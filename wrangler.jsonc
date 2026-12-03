@@ -1,0 +1,20 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "dafilemy",
+  "main": "src/worker/index.ts",
+  "compatibility_date": "2025-02-14",
+  "compatibility_flags": ["nodejs_compat"],
+  "assets": {
+    "directory": "./dist",
+    "binding": "ASSETS",
+    "not_found_handling": "single-page-application"
+  },
+  "triggers": {
+    "crons": ["0 2 * * *"]
+  },
+  "vars": {
+    "MAX_FILE_MB": "40",
+    "HOT_CACHE_MAX_MB": "10",
+    "COOLING_DAYS": "7"
+  }
+}

@@ -1,0 +1,6 @@
+{
+  "name": "Dafilemy",
+  "description": "Personal developer cloud vault with hierarchical folder organization, authenticated storage, zero-download native file previews, developer notes, and logical cooling analytics.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
