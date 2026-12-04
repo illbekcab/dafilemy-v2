@@ -36,38 +36,96 @@ enum UploadJobStatus {
   CLEANED
 }
 
+enum NoteType {
+  TEXT
+  HANDWRITING
+  MIXED
+  CHECKLIST
+  DOCUMENT
+  PDF_ANNOTATION
+}
+
+enum PaperBackground {
+  BLANK
+  RULED
+  GRID
+  DOT
+}
+
 model User {
-  id            String         @id @default(uuid()) @db.Uuid
-  passwordHash  String
-  tokenVersion  Int            @default(1)
-  createdAt     DateTime       @default(now())
-  updatedAt     DateTime       @updatedAt
-  refreshTokens RefreshToken[]
+  id                   String                @id @default(uuid()) @db.Uuid
+  passwordHash         String
+  tokenVersion         Int                   @default(1)
+  createdAt            DateTime              @default(now())
+  updatedAt            DateTime              @updatedAt
+  refreshTokens        RefreshToken[]
+  secureFolderConfig   SecureFolderConfig?
+  secureFolderSessions SecureFolderSession[]
 
   @@map("users")
 }
 
 model RefreshToken {
-  id        String    @id @default(uuid()) @db.Uuid
-  userId    String    @db.Uuid
-  tokenHash String    @unique
-  expiresAt DateTime
-  revokedAt DateTime?
-  createdAt DateTime  @default(now())
+  id                  String    @id @default(uuid()) @db.Uuid
+  userId              String    @db.Uuid
+  sessionId           String?   @db.Uuid
+  tokenHash           String    @unique
+  expiresAt           DateTime
+  lastActivityAt      DateTime  @default(now())
+  inactivityExpiresAt DateTime?
+  browserSessionOnly  Boolean   @default(false)
+  revokedAt           DateTime?
+  createdAt           DateTime  @default(now())
 
   user User @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   @@index([userId])
+  @@index([sessionId])
   @@index([expiresAt])
+  @@index([inactivityExpiresAt])
   @@map("refresh_tokens")
 }
 
+model SecureFolderConfig {
+  id             String    @id @default(uuid()) @db.Uuid
+  userId         String    @unique @db.Uuid
+  passwordHash   String
+  timeoutMinutes Int       @default(5)
+  failedAttempts Int       @default(0)
+  lockedUntil    DateTime?
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@map("secure_folder_configs")
+}
+
+model SecureFolderSession {
+  id              String    @id @default(uuid()) @db.Uuid
+  userId          String    @db.Uuid
+  parentSessionId String    @db.Uuid
+  tokenHash       String    @unique
+  lastActivityAt  DateTime  @default(now())
+  expiresAt       DateTime
+  revokedAt       DateTime?
+  createdAt       DateTime  @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([parentSessionId])
+  @@index([expiresAt])
+  @@map("secure_folder_sessions")
+}
+
 model Folder {
-  id        String   @id @default(uuid()) @db.Uuid
-  name      String
-  parentId  String?  @db.Uuid
-  createdAt DateTime @default(now())
-  updatedAt DateTime @updatedAt
+  id           String   @id @default(uuid()) @db.Uuid
+  name         String
+  parentId     String?  @db.Uuid
+  isSecureRoot Boolean  @default(false)
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
 
   parent   Folder?  @relation("FolderHierarchy", fields: [parentId], references: [id], onDelete: Cascade)
   children Folder[] @relation("FolderHierarchy")
@@ -76,6 +134,7 @@ model Folder {
   @@unique([parentId, name])
   @@index([parentId])
   @@index([name])
+  @@index([isSecureRoot])
   @@map("folders")
 }
 
@@ -103,9 +162,12 @@ model File {
   lastAccessedAt         DateTime        @default(now())
   archivedAt             DateTime?
 
-  folder     Folder?     @relation(fields: [folderId], references: [id], onDelete: Cascade)
-  notes      Note[]
-  uploadJobs UploadJob[]
+  folder          Folder?          @relation(fields: [folderId], references: [id], onDelete: Cascade)
+  notes           Note[]           @relation("FileDirectNotes")
+  pdfNotes        Note[]           @relation("PdfAnnotationNotes")
+  noteAttachments NoteAttachment[]
+  pdfAnnotations  NoteAnnotation[]
+  uploadJobs      UploadJob[]
 
   @@index([folderId])
   @@index([name])
@@ -119,18 +181,157 @@ model File {
   @@map("files")
 }
 
-model Note {
+model Notebook {
   id        String   @id @default(uuid()) @db.Uuid
-  fileId    String   @db.Uuid
-  title     String
-  content   String
+  name      String
+  color     String   @default("#3B82F6")
+  icon      String   @default("book")
+  parentId  String?  @db.Uuid
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
-  file File @relation(fields: [fileId], references: [id], onDelete: Cascade)
+  parent   Notebook?  @relation("NotebookHierarchy", fields: [parentId], references: [id], onDelete: SetNull)
+  children Notebook[] @relation("NotebookHierarchy")
+  notes    Note[]
+
+  @@index([parentId])
+  @@index([name])
+  @@map("notebooks")
+}
+
+model Note {
+  id              String    @id @default(uuid()) @db.Uuid
+  fileId          String?   @db.Uuid
+  notebookId      String?   @db.Uuid
+  sourcePdfFileId String?   @db.Uuid
+  title           String
+  content         String    @default("")
+  contentHtml     String    @default("")
+  checklistJson   String?
+  excerpt         String    @default("")
+  noteType        NoteType  @default(TEXT)
+  color           String    @default("#111722")
+  isPinned        Boolean   @default(false)
+  isFavorite      Boolean   @default(false)
+  isArchived      Boolean   @default(false)
+  isDeleted       Boolean   @default(false)
+  deletedAt       DateTime?
+  version         Int       @default(1)
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+
+  file          File?             @relation("FileDirectNotes", fields: [fileId], references: [id], onDelete: Cascade)
+  sourcePdfFile File?             @relation("PdfAnnotationNotes", fields: [sourcePdfFileId], references: [id], onDelete: SetNull)
+  notebook      Notebook?         @relation(fields: [notebookId], references: [id], onDelete: SetNull)
+  pages         NotePage[]
+  attachments   NoteAttachment[]
+  tags          NoteTagRelation[]
+  revisions     NoteRevision[]
+  annotations   NoteAnnotation[]
 
   @@index([fileId])
+  @@index([notebookId])
+  @@index([sourcePdfFileId])
+  @@index([isDeleted, isArchived, isPinned, updatedAt])
+  @@index([isFavorite])
+  @@index([noteType])
+  @@index([title])
   @@map("notes")
+}
+
+model NotePage {
+  id               String          @id @default(uuid()) @db.Uuid
+  noteId           String          @db.Uuid
+  pageNumber       Int
+  background       PaperBackground @default(BLANK)
+  width            Int             @default(1200)
+  height           Int             @default(1600)
+  strokesJson      String          @default("[]")
+  thumbnailDataUrl String?
+  createdAt        DateTime        @default(now())
+  updatedAt        DateTime        @updatedAt
+
+  note Note @relation(fields: [noteId], references: [id], onDelete: Cascade)
+
+  @@unique([noteId, pageNumber])
+  @@index([noteId])
+  @@map("note_pages")
+}
+
+model NoteAttachment {
+  id             String   @id @default(uuid()) @db.Uuid
+  noteId         String   @db.Uuid
+  fileId         String   @db.Uuid
+  displayName    String
+  attachmentType String   @default("file")
+  positionJson   String?
+  createdAt      DateTime @default(now())
+
+  note Note @relation(fields: [noteId], references: [id], onDelete: Cascade)
+  file File @relation(fields: [fileId], references: [id], onDelete: Cascade)
+
+  @@index([noteId])
+  @@index([fileId])
+  @@map("note_attachments")
+}
+
+model NoteTag {
+  id        String   @id @default(uuid()) @db.Uuid
+  name      String   @unique
+  color     String   @default("#3B82F6")
+  createdAt DateTime @default(now())
+
+  notes NoteTagRelation[]
+
+  @@map("note_tags")
+}
+
+model NoteTagRelation {
+  noteId String @db.Uuid
+  tagId  String @db.Uuid
+
+  note Note    @relation(fields: [noteId], references: [id], onDelete: Cascade)
+  tag  NoteTag @relation(fields: [tagId], references: [id], onDelete: Cascade)
+
+  @@id([noteId, tagId])
+  @@index([tagId])
+  @@map("note_tag_relations")
+}
+
+model NoteRevision {
+  id          String   @id @default(uuid()) @db.Uuid
+  noteId      String   @db.Uuid
+  version     Int
+  title       String
+  content     String
+  contentHtml String   @default("")
+  summary     String   @default("")
+  createdAt   DateTime @default(now())
+
+  note Note @relation(fields: [noteId], references: [id], onDelete: Cascade)
+
+  @@index([noteId, version])
+  @@map("note_revisions")
+}
+
+model NoteAnnotation {
+  id             String   @id @default(uuid()) @db.Uuid
+  fileId         String   @db.Uuid
+  noteId         String?  @db.Uuid
+  pageNumber     Int
+  strokesJson    String   @default("[]")
+  highlightsJson String   @default("[]")
+  textBoxesJson  String   @default("[]")
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  file File  @relation(fields: [fileId], references: [id], onDelete: Cascade)
+  note Note? @relation(fields: [noteId], references: [id], onDelete: SetNull)
+
+  @@unique([fileId, pageNumber])
+  @@index([fileId])
+  @@index([noteId])
+  @@map("note_annotations")
 }
 
 model SystemConfig {

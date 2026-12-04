@@ -16,12 +16,22 @@ import {
   Snowflake,
   Archive,
   Layers,
+  StickyNote,
+  Lock,
+  Unlock,
 } from 'lucide-react';
-import type { FolderItem, CoolingTier } from '../../shared/types';
+import type {
+  FolderItem,
+  CoolingTier,
+  SecureFolderStatusResponse,
+} from '../../shared/types';
 import { useWorkspaceStore } from '../../store/useWorkspaceStore';
 
 interface FolderTreeSidebarProps {
   folders: FolderItem[];
+  secureFolderStatus: SecureFolderStatusResponse | null;
+  onSecureFolderClick: (folderId: string) => void;
+  onLockSecureFolder: () => Promise<void>;
   onCreateFolder: (name: string, parentId: string | null) => Promise<void>;
   onRenameFolder: (id: string, name: string) => Promise<void>;
   onDeleteFolder: (id: string, name: string) => void;
@@ -34,6 +44,9 @@ interface TreeNode extends FolderItem {
 
 export const FolderTreeSidebar: React.FC<FolderTreeSidebarProps> = ({
   folders,
+  secureFolderStatus,
+  onSecureFolderClick,
+  onLockSecureFolder,
   onCreateFolder,
   onRenameFolder,
   onDeleteFolder,
@@ -69,6 +82,12 @@ export const FolderTreeSidebar: React.FC<FolderTreeSidebarProps> = ({
         roots.push(node);
       }
     });
+    // Pin SECURE FOLDER at the top of the folder list for clear visual prominence
+    roots.sort((a, b) => {
+      if (a.isSecureRoot && !b.isSecureRoot) return -1;
+      if (!a.isSecureRoot && b.isSecureRoot) return 1;
+      return a.name.localeCompare(b.name);
+    });
     return roots;
   }, [folders]);
 
@@ -103,29 +122,46 @@ export const FolderTreeSidebar: React.FC<FolderTreeSidebarProps> = ({
   const renderNode = (node: TreeNode, depth = 0) => {
     const isExpanded = expandedIds.has(node.id);
     const isSelected = currentFolderId === node.id && activeTab === 'explorer';
+    const isSecureRoot = Boolean(node.isSecureRoot);
+    const isSecureUnlocked = Boolean(secureFolderStatus?.unlocked);
 
     return (
       <div key={node.id}>
         <div
           onClick={() => {
+            if (isSecureRoot && !isSecureUnlocked) {
+              onSecureFolderClick(node.id);
+              return;
+            }
             setCurrentFolderId(node.id);
             setActiveTierFilter('ALL');
           }}
           style={{ paddingLeft: `${depth * 14 + 10}px` }}
           className={`group flex items-center justify-between pr-2 py-1.5 text-xs cursor-pointer rounded-md mx-2 select-none transition-colors ${
             isSelected
-              ? 'bg-blue-600/15 text-blue-300 font-medium'
+              ? isSecureRoot
+                ? 'bg-amber-500/15 text-amber-200 font-medium'
+                : 'bg-blue-600/15 text-blue-300 font-medium'
+              : isSecureRoot
+              ? 'text-amber-200/90 hover:bg-amber-500/10'
               : 'text-slate-300 hover:bg-[#171F2E]'
           }`}
         >
           <div className="flex items-center gap-1.5 min-w-0 flex-1">
             <button
               type="button"
-              onClick={(e) => toggleExpand(node.id, e)}
+              onClick={(e) => {
+                if (isSecureRoot && !isSecureUnlocked) {
+                  e.stopPropagation();
+                  onSecureFolderClick(node.id);
+                  return;
+                }
+                toggleExpand(node.id, e);
+              }}
               className="p-0.5 hover:bg-[#232D3F] rounded text-slate-500"
               aria-label={isExpanded ? 'Collapse folder' : 'Expand folder'}
             >
-              {node.childrenNodes.length > 0 ? (
+              {node.childrenNodes.length > 0 && (!isSecureRoot || isSecureUnlocked) ? (
                 isExpanded ? (
                   <ChevronDown className="w-3.5 h-3.5" />
                 ) : (
@@ -135,13 +171,19 @@ export const FolderTreeSidebar: React.FC<FolderTreeSidebarProps> = ({
                 <span className="w-3.5 h-3.5 inline-block" />
               )}
             </button>
-            {isExpanded || isSelected ? (
+            {isSecureRoot ? (
+              isSecureUnlocked ? (
+                <Unlock className="w-4 h-4 text-amber-400 shrink-0" />
+              ) : (
+                <Lock className="w-4 h-4 text-amber-400 shrink-0" />
+              )
+            ) : isExpanded || isSelected ? (
               <FolderOpen className="w-4 h-4 text-blue-400 shrink-0" />
             ) : (
               <FolderIcon className="w-4 h-4 text-blue-400/75 shrink-0" />
             )}
 
-            {editingFolderId === node.id ? (
+            {editingFolderId === node.id && !isSecureRoot ? (
               <form
                 onSubmit={(e) => handleRenameSubmit(e, node.id)}
                 onClick={(e) => e.stopPropagation()}
@@ -156,53 +198,78 @@ export const FolderTreeSidebar: React.FC<FolderTreeSidebarProps> = ({
                 />
               </form>
             ) : (
-              <span className="truncate">{node.name}</span>
+              <span className="truncate flex items-center gap-1.5">
+                <span className="truncate">{node.name}</span>
+                {isSecureRoot && (
+                  <span className="text-[10px] font-mono text-amber-400/80 shrink-0">
+                    {isSecureUnlocked ? 'Open' : 'Locked'}
+                  </span>
+                )}
+              </span>
             )}
           </div>
 
           <div
             onClick={(e) => e.stopPropagation()}
-            className="hidden group-hover:flex items-center gap-0.5 shrink-0"
+            className={`${
+              isSecureRoot && isSecureUnlocked ? 'flex' : 'hidden group-hover:flex'
+            } items-center gap-0.5 shrink-0`}
           >
-            <button
-              type="button"
-              onClick={() => {
-                setCreatingParentId(node.id);
-                setNewFolderName('');
-                setExpandedIds((prev) => new Set(prev).add(node.id));
-              }}
-              title="New Subfolder"
-              className="p-1 hover:bg-[#232D3F] rounded text-slate-400 hover:text-white"
-            >
-              <Plus className="w-3 h-3" />
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setEditingFolderId(node.id);
-                setEditingName(node.name);
-              }}
-              title="Rename Folder"
-              className="p-1 hover:bg-[#232D3F] rounded text-slate-400 hover:text-white"
-            >
-              <Edit3 className="w-3 h-3" />
-            </button>
-            <button
-              type="button"
-              onClick={() => setMovingFolder(node)}
-              title="Move Folder"
-              className="p-1 hover:bg-[#232D3F] rounded text-slate-400 hover:text-white"
-            >
-              <CornerDownRight className="w-3 h-3" />
-            </button>
-            <button
-              type="button"
-              onClick={() => onDeleteFolder(node.id, node.name)}
-              title="Delete Folder"
-              className="p-1 hover:bg-red-500/20 rounded text-slate-400 hover:text-red-400"
-            >
-              <Trash2 className="w-3 h-3" />
-            </button>
+            {(!isSecureRoot || isSecureUnlocked) && (
+              <button
+                type="button"
+                onClick={() => {
+                  setCreatingParentId(node.id);
+                  setNewFolderName('');
+                  setExpandedIds((prev) => new Set(prev).add(node.id));
+                }}
+                title="New Subfolder"
+                className="p-1 hover:bg-[#232D3F] rounded text-slate-400 hover:text-white"
+              >
+                <Plus className="w-3 h-3" />
+              </button>
+            )}
+            {isSecureRoot && isSecureUnlocked && (
+              <button
+                type="button"
+                onClick={() => void onLockSecureFolder()}
+                title="Lock Secure Folder"
+                className="p-1 hover:bg-amber-500/20 rounded text-amber-400 hover:text-amber-300"
+              >
+                <Lock className="w-3 h-3" />
+              </button>
+            )}
+            {!isSecureRoot && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setEditingFolderId(node.id);
+                    setEditingName(node.name);
+                  }}
+                  title="Rename Folder"
+                  className="p-1 hover:bg-[#232D3F] rounded text-slate-400 hover:text-white"
+                >
+                  <Edit3 className="w-3 h-3" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setMovingFolder(node)}
+                  title="Move Folder"
+                  className="p-1 hover:bg-[#232D3F] rounded text-slate-400 hover:text-white"
+                >
+                  <CornerDownRight className="w-3 h-3" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onDeleteFolder(node.id, node.name)}
+                  title="Delete Folder"
+                  className="p-1 hover:bg-red-500/20 rounded text-slate-400 hover:text-red-400"
+                >
+                  <Trash2 className="w-3 h-3" />
+                </button>
+              </>
+            )}
           </div>
         </div>
 
@@ -267,6 +334,18 @@ export const FolderTreeSidebar: React.FC<FolderTreeSidebarProps> = ({
         >
           <HardDrive className="w-4 h-4 text-slate-400 shrink-0" />
           <span>Root Directory</span>
+        </button>
+
+        <button
+          onClick={() => setActiveTab('notes')}
+          className={`w-full flex items-center gap-2.5 px-3 py-2 rounded-md transition-colors whitespace-nowrap ${
+            activeTab === 'notes'
+              ? 'bg-blue-600/15 text-blue-300 font-medium'
+              : 'text-slate-300 hover:bg-[#171F2E]'
+          }`}
+        >
+          <StickyNote className="w-4 h-4 text-amber-400 shrink-0" />
+          <span>Notes</span>
         </button>
 
         <button

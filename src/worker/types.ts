@@ -27,6 +27,7 @@ export interface WorkerEnv {
   HOT_CACHE_MAX_MB?: string;
   COOLING_DAYS?: string;
   MASTER_PASSWORD?: string;
+  ALLOWED_ORIGINS?: string;
   ASSETS?: WorkerFetcher;
 }
 
@@ -35,5 +36,7 @@ export interface WorkerVariables {
   authUser?: {
     id: string;
     tokenVersion: number;
+    sessionId: string | null;
   };
+  streamSfSessionId?: string | null;
 }

@@ -136,6 +136,8 @@ export interface WorkerJwtPayload {
   type: 'access' | 'refresh' | 'stream';
   fid?: string;
   jti?: string;
+  sid?: string;
+  sfSid?: string;
   iat: number;
   exp: number;
 }

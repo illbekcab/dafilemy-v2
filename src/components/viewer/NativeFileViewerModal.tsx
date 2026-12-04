@@ -9,6 +9,7 @@ import {
   FileQuestion,
   Loader2,
   AlertCircle,
+  PenTool,
 } from 'lucide-react';
 import type { FileItem } from '../../shared/types';
 import { resolveViewerCategory } from '../../shared/fileTypes';
@@ -29,6 +30,7 @@ interface NativeFileViewerModalProps {
   onClose: () => void;
   onSelectFile: (file: FileItem) => void;
   onFileAccessed?: () => void;
+  onAnnotatePdf?: (file: FileItem) => void;
 }
 
 export const NativeFileViewerModal: React.FC<NativeFileViewerModalProps> = ({
@@ -37,6 +39,7 @@ export const NativeFileViewerModal: React.FC<NativeFileViewerModalProps> = ({
   onClose,
   onSelectFile,
   onFileAccessed,
+  onAnnotatePdf,
 }) => {
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [textContent, setTextContent] = useState<string | null>(null);
@@ -177,6 +180,17 @@ export const NativeFileViewerModal: React.FC<NativeFileViewerModalProps> = ({
                 <ChevronRight className="w-4 h-4" />
               </button>
             </div>
+
+            {category === 'pdf' && onAnnotatePdf && (
+              <button
+                onClick={() => onAnnotatePdf(file)}
+                className="flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-blue-600 hover:bg-blue-500 text-xs font-medium text-white whitespace-nowrap shrink-0 transition-colors"
+                title="Open non-destructive PDF annotation workspace in Notes"
+              >
+                <PenTool className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">Annotate PDF</span>
+              </button>
+            )}
 
             <button
               onClick={handleExplicitDownload}

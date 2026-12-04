@@ -1,4 +1,4 @@
-import React, { useEffect, useState, useCallback } from 'react';
+import React, { Suspense, useEffect, useState, useCallback, useMemo } from 'react';
 import { useDropzone } from 'react-dropzone';
 import {
   Search,
@@ -22,14 +22,22 @@ import {
   Loader2,
   RefreshCw,
 } from 'lucide-react';
-import type { FolderItem, FileItem } from './shared/types';
+import type {
+  FolderItem,
+  FileItem,
+  SecureFolderStatusResponse,
+} from './shared/types';
 import {
   apiRequest,
+  broadcastSessionEvent,
+  clearSecureFolderToken,
   clearSessionTokens,
   computeFileSha256,
   formatBytes,
   getAccessToken,
   getRefreshToken,
+  getSecureFolderToken,
+  registerSessionCallbacks,
   requestFileStreamUrls,
   setSessionTokens,
 } from './lib/api';
@@ -38,6 +46,16 @@ import { FolderTreeSidebar } from './components/sidebar/FolderTreeSidebar';
 import { RightFileInspector } from './components/inspector/RightFileInspector';
 import { NativeFileViewerModal } from './components/viewer/NativeFileViewerModal';
 import { StorageAnalyticsView } from './components/analytics/StorageAnalyticsView';
+import { SessionTimeoutManager } from './components/security/SessionTimeoutManager';
+import {
+  SecureFolderModals,
+  SecureFolderStatusBanner,
+} from './components/security/SecureFolderModals';
+import { SecuritySettingsSection } from './components/security/SecuritySettingsSection';
+
+const NotesWorkspace = React.lazy(() =>
+  import('./components/notes/NotesWorkspace').then((m) => ({ default: m.NotesWorkspace }))
+);
 
 export default function App() {
   const {
@@ -74,6 +92,15 @@ export default function App() {
     confirmDialog,
     openConfirm,
     closeConfirm,
+    sessionExpiredMessage,
+    setSessionExpiredMessage,
+    secureFolderStatus,
+    setSecureFolderStatus,
+    secureFolderModalMode,
+    pendingSecureFolderId,
+    openSecureFolderModal,
+    closeSecureFolderModal,
+    openPdfAnnotationForFile,
   } = useWorkspaceStore();
 
   const [authStatus, setAuthStatus] = useState<{
@@ -135,6 +162,78 @@ export default function App() {
     setFolders(res.folders);
   }, []);
 
+  const fetchSecureFolderStatus = useCallback(async () => {
+    try {
+      const res = await apiRequest<SecureFolderStatusResponse>('/api/secure-folder/status');
+      setSecureFolderStatus(res);
+    } catch {
+      // Ignore if unauthenticated
+    }
+  }, [setSecureFolderStatus]);
+
+  const handleForceLogout = useCallback(
+    (reason?: string) => {
+      clearSessionTokens();
+      setSelectedFile(null);
+      closeViewer();
+      setSecureFolderStatus(null);
+      closeSecureFolderModal();
+      setSessionExpiredMessage(
+        reason || 'You were logged out due to inactivity. Please log in again.'
+      );
+      setAuthStatus((prev) => ({
+        ...prev,
+        checking: false,
+        initialized: true,
+        authenticated: false,
+      }));
+    },
+    [closeSecureFolderModal, closeViewer, setSecureFolderStatus, setSelectedFile, setSessionExpiredMessage]
+  );
+
+  // Determine if currently viewing SECURE FOLDER or any nested subfolder inside it
+  const isInsideSecureFolder = useMemo(() => {
+    if (!currentFolderId || currentFolderId === 'all') return false;
+    const map = new Map(folders.map((f) => [f.id, f]));
+    let cur: string | null = currentFolderId;
+    let guard = 0;
+    while (cur && guard < 100) {
+      guard++;
+      const node = map.get(cur);
+      if (!node) return false;
+      if (node.isSecureRoot) return true;
+      cur = node.parentId;
+    }
+    return false;
+  }, [currentFolderId, folders]);
+
+  const handleSecureFolderLockedCleanup = useCallback(() => {
+    clearSecureFolderToken();
+    void fetchSecureFolderStatus();
+    void fetchFolders();
+    if (isInsideSecureFolder) {
+      setCurrentFolderId('all');
+      setSelectedFile(null);
+      closeViewer();
+    }
+  }, [
+    closeViewer,
+    fetchFolders,
+    fetchSecureFolderStatus,
+    isInsideSecureFolder,
+    setCurrentFolderId,
+    setSelectedFile,
+  ]);
+
+  useEffect(() => {
+    registerSessionCallbacks({
+      onSessionExpired: (msg) => handleForceLogout(msg),
+      onSecureFolderLocked: () => {
+        handleSecureFolderLockedCleanup();
+      },
+    });
+  }, [handleForceLogout, handleSecureFolderLockedCleanup]);
+
   const fetchFiles = useCallback(async () => {
     setLoadingFiles(true);
     try {
@@ -177,6 +276,7 @@ export default function App() {
 
   useEffect(() => {
     if (authStatus.authenticated) {
+      void fetchSecureFolderStatus();
       void fetchFolders();
       void fetchFiles();
       apiRequest<{
@@ -191,7 +291,7 @@ export default function App() {
         })
         .catch(() => {});
     }
-  }, [authStatus.authenticated, fetchFolders, fetchFiles]);
+  }, [authStatus.authenticated, fetchFolders, fetchFiles, fetchSecureFolderStatus]);
 
   // Signed Upload Workflow (supports both Cloudinary Direct Signed Upload and Local Vault PUT)
   const executeSignedUpload = useCallback(
@@ -306,8 +406,12 @@ export default function App() {
           await new Promise<void>((resolve, reject) => {
             const xhr = new XMLHttpRequest();
             xhr.open('PUT', sigRes.uploadUrl);
+            xhr.withCredentials = true;
+            xhr.setRequestHeader('X-Requested-With', 'Dafilemy-SPA');
             const token = getAccessToken();
             if (token) xhr.setRequestHeader('Authorization', `Bearer ${token}`);
+            const sfTok = getSecureFolderToken();
+            if (sfTok) xhr.setRequestHeader('X-Secure-Folder-Token', sfTok);
             xhr.setRequestHeader('Content-Type', file.type || 'application/octet-stream');
 
             xhr.upload.onprogress = (event) => {
@@ -393,6 +497,7 @@ export default function App() {
       });
 
       setSessionTokens(res.accessToken, res.refreshToken);
+      setSessionExpiredMessage(null);
       setPasswordInput('');
       setConfirmPasswordInput('');
       setAuthStatus((prev) => ({
@@ -482,6 +587,12 @@ export default function App() {
                 : 'Create your master password to initialize this single-owner vault.'}
             </p>
           </div>
+
+          {sessionExpiredMessage && (
+            <div className="p-3 rounded-lg bg-amber-500/10 border border-amber-500/30 text-amber-200 text-xs leading-relaxed">
+              {sessionExpiredMessage}
+            </div>
+          )}
 
           <form onSubmit={handleAuthSubmit} className="space-y-4">
             <div>
@@ -684,9 +795,45 @@ export default function App() {
         </div>
       )}
 
+      {/* Backend-Enforced Automatic Session Timeout Controller */}
+      <SessionTimeoutManager
+        authenticated={authStatus.authenticated}
+        onForceLogout={handleForceLogout}
+        onSecureFolderRemoteLock={handleSecureFolderLockedCleanup}
+      />
+
+      {/* Secure Folder First-Use Setup & Unlock Modals */}
+      <SecureFolderModals
+        mode={secureFolderModalMode}
+        status={secureFolderStatus}
+        onClose={closeSecureFolderModal}
+        onUnlocked={async (nextStatus) => {
+          const targetId = pendingSecureFolderId || nextStatus.folderId;
+          setSecureFolderStatus(nextStatus);
+          closeSecureFolderModal();
+          await fetchFolders();
+          if (targetId) {
+            setCurrentFolderId(targetId);
+          }
+          showToast('SECURE FOLDER unlocked', 'success');
+        }}
+      />
+
       {/* Left Sidebar Explorer */}
       <FolderTreeSidebar
         folders={folders}
+        secureFolderStatus={secureFolderStatus}
+        onSecureFolderClick={(folderId) => {
+          const mode = secureFolderStatus?.configured ? 'unlock' : 'setup';
+          openSecureFolderModal(mode, folderId);
+        }}
+        onLockSecureFolder={async () => {
+          await apiRequest('/api/secure-folder/lock', { method: 'POST' }).catch(() => {});
+          clearSecureFolderToken();
+          broadcastSessionEvent({ type: 'sf_lock' });
+          handleSecureFolderLockedCleanup();
+          showToast('SECURE FOLDER locked', 'info');
+        }}
         onCreateFolder={async (name, parentId) => {
           try {
             await apiRequest('/api/folders', {
@@ -730,7 +877,9 @@ export default function App() {
         {/* Top Bar: Breadcrumbs on left, Search + Primary Upload + Lock on right */}
         <header className="h-14 px-5 bg-[#111722] border-b border-[#232D3F] flex items-center justify-between gap-6 shrink-0">
           <div className="flex items-center gap-1.5 text-xs font-mono overflow-x-auto min-w-0">
-            {activeTab === 'analytics' ? (
+            {activeTab === 'notes' ? (
+              <span className="text-slate-200 font-sans font-medium">Notes</span>
+            ) : activeTab === 'analytics' ? (
               <span className="text-slate-200 font-sans font-medium">Storage Analytics</span>
             ) : activeTab === 'settings' ? (
               <span className="text-slate-200 font-sans font-medium">Settings</span>
@@ -811,8 +960,10 @@ export default function App() {
                   method: 'POST',
                   body: JSON.stringify({ refreshToken: rt }),
                 }).catch(() => {});
+                broadcastSessionEvent({ type: 'logout', reason: 'You locked your Dafilemy vault.' });
                 clearSessionTokens();
                 setSelectedFile(null);
+                setSecureFolderStatus(null);
                 closeViewer();
                 setAuthStatus((prev) => ({
                   ...prev,
@@ -869,7 +1020,18 @@ export default function App() {
         )}
 
         {/* Main Content Switcher */}
-        {activeTab === 'analytics' ? (
+        {activeTab === 'notes' ? (
+          <Suspense
+            fallback={
+              <div className="flex-1 flex items-center justify-center bg-[#0B0F17] text-slate-400 gap-2 text-xs">
+                <Loader2 className="w-4 h-4 animate-spin text-blue-500" />
+                <span>Loading Notes Workspace...</span>
+              </div>
+            }
+          >
+            <NotesWorkspace onOpenFileInViewer={(file) => openViewer(file)} />
+          </Suspense>
+        ) : activeTab === 'analytics' ? (
           <StorageAnalyticsView />
         ) : activeTab === 'settings' ? (
           <div className="flex-1 overflow-y-auto p-6 max-w-2xl space-y-8">
@@ -1010,9 +1172,28 @@ export default function App() {
                 Update Password
               </button>
             </form>
+
+            {/* Additive Security: Automatic Session Timeout & SECURE FOLDER Settings */}
+            <SecuritySettingsSection
+              secureFolderStatus={secureFolderStatus}
+              onRefreshSecureFolderStatus={fetchSecureFolderStatus}
+              onOpenSecureFolderSetup={() => openSecureFolderModal('setup')}
+              onToast={showToast}
+            />
           </div>
         ) : (
           <div className="flex-1 flex flex-col min-h-0">
+            {/* Secure Folder Active Unlock Banner */}
+            {isInsideSecureFolder && secureFolderStatus?.unlocked && (
+              <SecureFolderStatusBanner
+                status={secureFolderStatus}
+                onLocked={() => {
+                  handleSecureFolderLockedCleanup();
+                  showToast('SECURE FOLDER locked', 'info');
+                }}
+              />
+            )}
+
             {/* Explorer Filter & Sort Toolbar */}
             <div className="px-5 py-2.5 bg-[#0B0F17] border-b border-[#232D3F] flex flex-wrap items-center justify-between gap-3 text-xs">
               <div className="flex items-center gap-2">
@@ -1419,6 +1600,7 @@ export default function App() {
           onFileAccessed={() => {
             void fetchFiles();
           }}
+          onAnnotatePdf={(pdfFile) => openPdfAnnotationForFile(pdfFile)}
         />
       )}
     </div>

@@ -52,3 +52,21 @@ npm run deploy:cf
 ```
 
 This runs `npx prisma generate`, builds the React 19 frontend into `dist/` (served via Cloudflare Workers Static Assets configured in `wrangler.jsonc`), and deploys `src/worker/index.ts` along with the daily `0 2 * * *` cooling Cron Trigger.
+
+---
+
+## Additive Modules & Security Architecture
+
+### 1. Notes Module (PostgreSQL + Prisma + Existing Cloudinary Pipeline)
+- Running `npm run prisma:migrate:deploy` applies migration `20261203120000_notes_session_timeout_secure_folder`, adding `notebooks`, `note_pages`, `note_attachments`, `note_revisions`, `note_tags`, `note_tag_relations`, `note_annotations`, and `secure_folder_sessions`, while extending `notes`, `folders`, `vault_config`, and `refresh_tokens` non-destructively.
+- Rich text, checklists, handwriting stroke vectors, revisions, and non-destructive PDF annotations are stored in PostgreSQL; binary attachments and optional exported PDFs reuse the existing Dafilemy upload + Cloudinary (`type=authenticated`) pipeline.
+
+### 2. Backend-Enforced Automatic Session Timeout
+- Every authenticated session tracks `lastActivityAt` on the server (updated via throttled `POST /api/auth/activity` on genuine user interaction; read-only session checks do not extend expiration).
+- Configurable inactivity timeouts (5, 10, 15, 30, 45, 60 minutes; default 15 min) and optional browser-close logout are enforced server-side on every protected endpoint and refresh attempt, revoking refresh tokens, locking the Secure Folder, and clearing HttpOnly session cookies.
+
+### 3. Password-Protected `SECURE FOLDER`
+- A single protected root folder (`SECURE FOLDER`, non-renamable, non-deletable, non-duplicable) and all nested subfolders enforce secondary server-side password authentication distinct from the main vault password.
+- Unlock sessions are short-lived, session-bound (HttpOnly cookie + `X-Secure-Folder-Token`), rate-limited (5 failed attempts trigger a 5-minute lockout), and automatically locked on inactivity (default 5 min) or main logout.
+- **Security boundary**: `SECURE FOLDER` enforces server-side password access control across all folder, file, upload, stream, search, and cooling routes, paired with Cloudinary `type=authenticated` signed delivery. Files are not client-side encrypted at rest.
+

@@ -1,5 +1,9 @@
 import { create } from 'zustand';
-import type { CoolingTier, FileItem } from '../shared/types';
+import type {
+  CoolingTier,
+  FileItem,
+  SecureFolderStatusResponse,
+} from '../shared/types';
 
 export interface UploadTask {
   id: string;
@@ -32,10 +36,18 @@ interface WorkspaceState {
   sortBy: 'createdAt' | 'name' | 'size' | 'lastAccessedAt';
   sortOrder: 'asc' | 'desc';
   rightPanelOpen: boolean;
-  activeTab: 'explorer' | 'analytics' | 'settings';
+  activeTab: 'explorer' | 'notes' | 'analytics' | 'settings';
   uploads: UploadTask[];
   toast: { message: string; type: 'success' | 'error' | 'info' } | null;
   confirmDialog: ConfirmDialogState | null;
+
+  // Additive Notes, Session Timeout & Secure Folder state
+  activeNoteId: string | null;
+  pendingPdfAnnotateFile: FileItem | null;
+  sessionExpiredMessage: string | null;
+  secureFolderStatus: SecureFolderStatusResponse | null;
+  secureFolderModalMode: 'none' | 'setup' | 'unlock';
+  pendingSecureFolderId: string | null;
 
   setCurrentFolderId: (id: string | null) => void;
   setSelectedFile: (file: FileItem | null) => void;
@@ -50,12 +62,20 @@ interface WorkspaceState {
   setSortBy: (sort: 'createdAt' | 'name' | 'size' | 'lastAccessedAt') => void;
   toggleSortOrder: () => void;
   setRightPanelOpen: (open: boolean) => void;
-  setActiveTab: (tab: 'explorer' | 'analytics' | 'settings') => void;
+  setActiveTab: (tab: 'explorer' | 'notes' | 'analytics' | 'settings') => void;
   upsertUpload: (task: UploadTask) => void;
   removeUpload: (id: string) => void;
   showToast: (message: string, type?: 'success' | 'error' | 'info') => void;
   openConfirm: (dialog: ConfirmDialogState) => void;
   closeConfirm: () => void;
+
+  setActiveNoteId: (id: string | null) => void;
+  openPdfAnnotationForFile: (file: FileItem) => void;
+  clearPendingPdfAnnotateFile: () => void;
+  setSessionExpiredMessage: (msg: string | null) => void;
+  setSecureFolderStatus: (status: SecureFolderStatusResponse | null) => void;
+  openSecureFolderModal: (mode: 'setup' | 'unlock', targetFolderId?: string | null) => void;
+  closeSecureFolderModal: () => void;
 }
 
 export const useWorkspaceStore = create<WorkspaceState>((set) => ({
@@ -74,6 +94,13 @@ export const useWorkspaceStore = create<WorkspaceState>((set) => ({
   uploads: [],
   toast: null,
   confirmDialog: null,
+
+  activeNoteId: null,
+  pendingPdfAnnotateFile: null,
+  sessionExpiredMessage: null,
+  secureFolderStatus: null,
+  secureFolderModalMode: 'none',
+  pendingSecureFolderId: null,
 
   setCurrentFolderId: (id) =>
     set({ currentFolderId: id, selectedFileIds: [], activeTab: 'explorer' }),
@@ -119,4 +146,19 @@ export const useWorkspaceStore = create<WorkspaceState>((set) => ({
   },
   openConfirm: (confirmDialog) => set({ confirmDialog }),
   closeConfirm: () => set({ confirmDialog: null }),
+
+  setActiveNoteId: (activeNoteId) => set({ activeNoteId }),
+  openPdfAnnotationForFile: (file) =>
+    set({
+      viewerFile: null,
+      activeTab: 'notes',
+      pendingPdfAnnotateFile: file,
+    }),
+  clearPendingPdfAnnotateFile: () => set({ pendingPdfAnnotateFile: null }),
+  setSessionExpiredMessage: (sessionExpiredMessage) => set({ sessionExpiredMessage }),
+  setSecureFolderStatus: (secureFolderStatus) => set({ secureFolderStatus }),
+  openSecureFolderModal: (mode, targetFolderId = null) =>
+    set({ secureFolderModalMode: mode, pendingSecureFolderId: targetFolderId }),
+  closeSecureFolderModal: () =>
+    set({ secureFolderModalMode: 'none', pendingSecureFolderId: null }),
 }));

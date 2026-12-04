@@ -30,6 +30,24 @@ import {
   verifyPassword,
 } from './crypto.ts';
 import { createWorkerPrismaClient } from './db.ts';
+import { registerWorkerNotesRoutes } from './notesRoutes.ts';
+import {
+  ACCESS_COOKIE_NAME,
+  REFRESH_COOKIE_NAME,
+  WORKER_SECURE_FOLDER_NAME,
+  clearWorkerAuthCookies,
+  ensureWorkerSecureFolderRoot,
+  evaluateWorkerMainSession,
+  getWorkerSecureTreeFolderIds,
+  getWorkerSecurityConfig,
+  isWorkerFolderInSecureTree,
+  parseWorkerCookies,
+  registerWorkerSecurityRoutes,
+  revokeWorkerSession,
+  setWorkerAuthCookies,
+  verifyWorkerSecureFolderSession,
+  verifyWorkerSecureFolderSessionById,
+} from './securityRoutes.ts';
 import type {
   WorkerEnv,
   WorkerExecutionContext,
@@ -54,17 +72,104 @@ function extractBearerToken(c: Context<{ Bindings: WorkerEnv; Variables: WorkerV
   if (header && header.startsWith('Bearer ')) {
     return header.slice(7).trim();
   }
+  const cookies = parseWorkerCookies(c.req.header('cookie'));
+  if (cookies[ACCESS_COOKIE_NAME]) {
+    return cookies[ACCESS_COOKIE_NAME];
+  }
   return null;
 }
 
-// Security headers & per-request Prisma Neon client initialization
+function parseAllowedOrigins(env: WorkerEnv): string[] {
+  if (!env.ALLOWED_ORIGINS) return [];
+  return env.ALLOWED_ORIGINS.split(',')
+    .map((o) => o.trim().replace(/\/+$/, ''))
+    .filter(Boolean);
+}
+
+function isOriginAllowed(origin: string, reqUrl: string, allowedOrigins: string[]): boolean {
+  const cleanOrigin = origin.trim().replace(/\/+$/, '');
+  try {
+    const reqOrigin = new URL(reqUrl).origin;
+    if (cleanOrigin === reqOrigin) return true;
+  } catch {
+    // ignore
+  }
+  return allowedOrigins.includes(cleanOrigin);
+}
+
+function isWorkerCsrfSafeForMutation(
+  c: Context<{ Bindings: WorkerEnv; Variables: WorkerVariables }>,
+  allowedOrigins: string[]
+): boolean {
+  const authHeader = c.req.header('authorization');
+  if (authHeader && authHeader.startsWith('Bearer ')) return true;
+  if (c.req.header('x-requested-with')) return true;
+  const origin = c.req.header('origin');
+  if (!origin) return false;
+  return isOriginAllowed(origin, c.req.url, allowedOrigins);
+}
+
+// Security headers, allowlist-only CORS, CSRF protection & per-request Prisma Neon client initialization
 app.use('/api/*', async (c, next) => {
   c.header('X-Content-Type-Options', 'nosniff');
   c.header('Referrer-Policy', 'strict-origin-when-cross-origin');
+  c.header('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+  if (c.req.url.startsWith('https://')) {
+    c.header('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+  }
+  if (c.req.path.startsWith('/api/auth/') || c.req.path.startsWith('/api/secure-folder/')) {
+    c.header('Cache-Control', 'no-store, no-cache, must-revalidate');
+    c.header('Pragma', 'no-cache');
+  }
+
+  const allowedOrigins = parseAllowedOrigins(c.env);
+  const origin = c.req.header('origin');
+  if (origin && isOriginAllowed(origin, c.req.url, allowedOrigins)) {
+    c.header('Access-Control-Allow-Origin', origin);
+    c.header('Access-Control-Allow-Credentials', 'true');
+    c.header('Vary', 'Origin');
+  }
+
+  if (c.req.method === 'OPTIONS') {
+    if (!origin || !isOriginAllowed(origin, c.req.url, allowedOrigins)) {
+      return c.text('Forbidden origin', 403);
+    }
+    c.header('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
+    c.header(
+      'Access-Control-Allow-Headers',
+      'Authorization, Content-Type, X-Requested-With, X-Secure-Folder-Token'
+    );
+    c.header('Access-Control-Max-Age', '600');
+    return c.body(null, 204);
+  }
+
+  const method = c.req.method.toUpperCase();
+  if (
+    (method === 'POST' || method === 'PUT' || method === 'PATCH' || method === 'DELETE') &&
+    !isWorkerCsrfSafeForMutation(c, allowedOrigins)
+  ) {
+    return c.json({ error: 'Cross-site request blocked by CSRF protection' }, 403);
+  }
+
+  if (c.req.path === '/api/health') {
+    return next();
+  }
 
   if (!c.env.DATABASE_URL) {
     return c.json({ error: 'DATABASE_URL secret is not configured on this Worker' }, 503);
   }
+  if (
+    !c.env.JWT_SECRET ||
+    c.env.JWT_SECRET.trim().length < 16 ||
+    !c.env.JWT_REFRESH_SECRET ||
+    c.env.JWT_REFRESH_SECRET.trim().length < 16
+  ) {
+    return c.json(
+      { error: 'JWT_SECRET and JWT_REFRESH_SECRET Worker secrets must be configured (min 16 chars).' },
+      503
+    );
+  }
+
   const prisma = createWorkerPrismaClient(c.env.DATABASE_URL);
   c.set('prisma', prisma);
   try {
@@ -92,7 +197,22 @@ async function requireAuth(
     return c.json({ error: 'Session has been revoked' }, 401);
   }
 
-  c.set('authUser', { id: user.id, tokenVersion: user.tokenVersion });
+  const sessionId = typeof payload.sid === 'string' ? payload.sid : null;
+  const evalRes = await evaluateWorkerMainSession(prisma, sessionId);
+  if (!evalRes.valid) {
+    clearWorkerAuthCookies(c);
+    return c.json(
+      {
+        error: evalRes.expiredByInactivity
+          ? 'Session expired due to inactivity. Please log in again.'
+          : 'Session has expired or been revoked.',
+        code: evalRes.expiredByInactivity ? 'SESSION_INACTIVE_TIMEOUT' : 'SESSION_REVOKED',
+      },
+      401
+    );
+  }
+
+  c.set('authUser', { id: user.id, tokenVersion: user.tokenVersion, sessionId });
   await next();
 }
 
@@ -119,23 +239,50 @@ async function requireAuthOrStreamToken(
     return c.json({ error: 'Session has been revoked' }, 401);
   }
 
-  c.set('authUser', { id: user.id, tokenVersion: user.tokenVersion });
+  const sessionId = typeof payload.sid === 'string' ? payload.sid : null;
+  const evalRes = await evaluateWorkerMainSession(prisma, sessionId);
+  if (!evalRes.valid) {
+    clearWorkerAuthCookies(c);
+    return c.json(
+      {
+        error: 'Session expired due to inactivity.',
+        code: 'SESSION_INACTIVE_TIMEOUT',
+      },
+      401
+    );
+  }
+
+  c.set('authUser', { id: user.id, tokenVersion: user.tokenVersion, sessionId });
+  c.set('streamSfSessionId', typeof payload.sfSid === 'string' ? payload.sfSid : null);
   await next();
 }
 
 async function issueSessionTokens(
   c: Context<{ Bindings: WorkerEnv; Variables: WorkerVariables }>,
   userId: string,
-  tokenVersion: number
+  tokenVersion: number,
+  existingSessionId?: string,
+  preservedActivity?: { lastActivityAt: Date; inactivityExpiresAt: Date | null }
 ) {
   const prisma = c.get('prisma');
+  const secCfg = await getWorkerSecurityConfig(prisma);
+  const sessionId = existingSessionId || crypto.randomUUID();
+  const nowMs = Date.now();
+  const now = new Date(nowMs);
+  const lastActivityAt = preservedActivity ? preservedActivity.lastActivityAt : now;
+  const inactivityExpiresAt = preservedActivity
+    ? preservedActivity.inactivityExpiresAt
+    : secCfg.autoLogoutEnabled
+      ? new Date(nowMs + secCfg.inactivityTimeoutMinutes * 60_000)
+      : null;
+
   const accessToken = await signJwt(
-    { sub: userId, tv: tokenVersion, type: 'access' },
+    { sub: userId, tv: tokenVersion, type: 'access', sid: sessionId },
     c.env.JWT_SECRET,
     ACCESS_TOKEN_TTL
   );
   const refreshToken = await signJwt(
-    { sub: userId, tv: tokenVersion, type: 'refresh', jti: crypto.randomUUID() },
+    { sub: userId, tv: tokenVersion, type: 'refresh', jti: crypto.randomUUID(), sid: sessionId },
     c.env.JWT_REFRESH_SECRET,
     REFRESH_TOKEN_TTL
   );
@@ -143,12 +290,17 @@ async function issueSessionTokens(
   await prisma.refreshToken.create({
     data: {
       userId,
+      sessionId,
       tokenHash: await sha256Hex(refreshToken),
-      expiresAt: new Date(Date.now() + REFRESH_TOKEN_TTL * 1000),
+      expiresAt: new Date(nowMs + REFRESH_TOKEN_TTL * 1000),
+      lastActivityAt,
+      inactivityExpiresAt,
+      browserSessionOnly: secCfg.logoutOnBrowserClose,
     },
   });
 
-  return { accessToken, refreshToken };
+  setWorkerAuthCookies(c, accessToken, refreshToken, secCfg.logoutOnBrowserClose);
+  return { accessToken, refreshToken, sessionId };
 }
 
 async function ensureEnvMasterUser(
@@ -199,7 +351,9 @@ app.get('/api/auth/status', async (c) => {
       payload.sub === user.id &&
       payload.tv === user.tokenVersion
     ) {
-      authenticated = true;
+      const sid = typeof payload.sid === 'string' ? payload.sid : null;
+      const evalRes = await evaluateWorkerMainSession(prisma, sid);
+      authenticated = evalRes.valid;
     }
   }
   return c.json({ initialized, authenticated, envManaged });
@@ -238,36 +392,82 @@ app.post('/api/auth/initialize', async (c) => {
 app.post('/api/auth/login', async (c) => {
   await ensureEnvMasterUser(c);
   const body = await c.req.json().catch(() => ({}));
-  const parsed = z.object({ password: z.string().min(1) }).safeParse(body);
+  const parsed = z.object({ password: z.string().min(1).max(256) }).safeParse(body);
   if (!parsed.success) return c.json({ error: 'Password is required' }, 400);
 
   const prisma = c.get('prisma');
   const user = await prisma.user.findFirst();
   if (!user) return c.json({ error: 'Workspace not initialized yet' }, 400);
 
+  // DB-backed brute-force protection across distributed Worker isolates
+  const nowMs = Date.now();
+  const throttleRows = await prisma.systemConfig.findMany({
+    where: { key: { in: ['authLoginFailedAttempts', 'authLoginLockedUntil'] } },
+  });
+  const throttleMap = new Map(throttleRows.map((r) => [r.key, r.value]));
+  const lockedUntilMs = Number(throttleMap.get('authLoginLockedUntil') || '0');
+  if (lockedUntilMs > nowMs) {
+    const waitSecs = Math.ceil((lockedUntilMs - nowMs) / 1000);
+    return c.json(
+      { error: `Too many failed login attempts. Try again in ${waitSecs} seconds.` },
+      429
+    );
+  }
+
   const envPw = c.env.MASTER_PASSWORD?.trim();
   const valid = envPw
     ? timingSafeEqualStrings(parsed.data.password, envPw)
     : await verifyPassword(parsed.data.password, user.passwordHash);
 
-  if (!valid) return c.json({ error: 'Invalid master password' }, 401);
+  if (!valid) {
+    const prevFails = lockedUntilMs > 0 ? 0 : Number(throttleMap.get('authLoginFailedAttempts') || '0');
+    const nextFails = prevFails + 1;
+    const nextLockUntil = nextFails >= 5 ? nowMs + 5 * 60_000 : 0;
+    await prisma.systemConfig.upsert({
+      where: { key: 'authLoginFailedAttempts' },
+      update: { value: String(nextFails) },
+      create: { key: 'authLoginFailedAttempts', value: String(nextFails) },
+    });
+    await prisma.systemConfig.upsert({
+      where: { key: 'authLoginLockedUntil' },
+      update: { value: String(nextLockUntil) },
+      create: { key: 'authLoginLockedUntil', value: String(nextLockUntil) },
+    });
+    if (nextLockUntil > 0) {
+      return c.json(
+        { error: 'Too many failed login attempts. Vault login temporarily locked for 5 minutes.' },
+        429
+      );
+    }
+    return c.json({ error: 'Invalid master password' }, 401);
+  }
 
+  await prisma.systemConfig.deleteMany({
+    where: { key: { in: ['authLoginFailedAttempts', 'authLoginLockedUntil'] } },
+  });
+
+  await ensureWorkerSecureFolderRoot(prisma);
   const tokens = await issueSessionTokens(c, user.id, user.tokenVersion);
   return c.json({ authenticated: true, ...tokens });
 });
 
 app.post('/api/auth/refresh', async (c) => {
-  const body = await c.req.json().catch(() => ({}));
-  const parsed = z.object({ refreshToken: z.string().min(1) }).safeParse(body);
-  if (!parsed.success) return c.json({ error: 'Refresh token missing' }, 401);
+  const body = (await c.req.json().catch(() => ({}))) as { refreshToken?: string };
+  const cookies = parseWorkerCookies(c.req.header('cookie'));
+  const rawRefresh =
+    typeof body.refreshToken === 'string' && body.refreshToken.length > 0
+      ? body.refreshToken
+      : cookies[REFRESH_COOKIE_NAME] || '';
+  if (!rawRefresh) return c.json({ error: 'Refresh token missing' }, 401);
 
-  const payload = await verifyJwt(parsed.data.refreshToken, c.env.JWT_REFRESH_SECRET);
+  const payload = await verifyJwt(rawRefresh, c.env.JWT_REFRESH_SECRET);
   if (!payload || payload.type !== 'refresh') {
+    clearWorkerAuthCookies(c);
     return c.json({ error: 'Invalid refresh token' }, 401);
   }
 
   const prisma = c.get('prisma');
-  const tokenHash = await sha256Hex(parsed.data.refreshToken);
+  const tokenHash = await sha256Hex(rawRefresh);
   const stored = await prisma.refreshToken.findUnique({
     where: { tokenHash },
     include: { user: true },
@@ -279,7 +479,20 @@ app.post('/api/auth/refresh', async (c) => {
     stored.expiresAt.getTime() < Date.now() ||
     stored.user.tokenVersion !== payload.tv
   ) {
+    clearWorkerAuthCookies(c);
     return c.json({ error: 'Refresh token expired or revoked' }, 401);
+  }
+
+  const evalRes = await evaluateWorkerMainSession(prisma, stored.sessionId);
+  if (!evalRes.valid) {
+    clearWorkerAuthCookies(c);
+    return c.json(
+      {
+        error: 'Session expired due to inactivity. Please log in again.',
+        code: 'SESSION_INACTIVE_TIMEOUT',
+      },
+      401
+    );
   }
 
   await prisma.refreshToken.update({
@@ -287,22 +500,45 @@ app.post('/api/auth/refresh', async (c) => {
     data: { revokedAt: new Date() },
   });
 
-  const tokens = await issueSessionTokens(c, stored.user.id, stored.user.tokenVersion);
+  // Preserve original lastActivityAt so silent token refresh never extends an idle session
+  const tokens = await issueSessionTokens(
+    c,
+    stored.user.id,
+    stored.user.tokenVersion,
+    stored.sessionId ?? undefined,
+    {
+      lastActivityAt: stored.lastActivityAt,
+      inactivityExpiresAt: stored.inactivityExpiresAt,
+    }
+  );
   return c.json({ authenticated: true, ...tokens });
 });
 
 app.post('/api/auth/logout', async (c) => {
   const body = (await c.req.json().catch(() => ({}))) as { refreshToken?: string };
-  if (typeof body.refreshToken === 'string' && body.refreshToken.length > 0) {
-    const prisma = c.get('prisma');
-    const tokenHash = await sha256Hex(body.refreshToken);
-    await prisma.refreshToken
-      .updateMany({
-        where: { tokenHash, revokedAt: null },
-        data: { revokedAt: new Date() },
-      })
-      .catch(() => {});
+  const cookies = parseWorkerCookies(c.req.header('cookie'));
+  const rawRefresh =
+    typeof body.refreshToken === 'string' && body.refreshToken.length > 0
+      ? body.refreshToken
+      : cookies[REFRESH_COOKIE_NAME] || '';
+  const prisma = c.get('prisma');
+
+  if (rawRefresh) {
+    const tokenHash = await sha256Hex(rawRefresh);
+    const stored = await prisma.refreshToken.findUnique({ where: { tokenHash } });
+    if (stored) {
+      await revokeWorkerSession(prisma, stored.sessionId);
+    }
+  } else {
+    const accessTok = extractBearerToken(c);
+    if (accessTok) {
+      const payload = await verifyJwt(accessTok, c.env.JWT_SECRET);
+      if (payload && typeof payload.sid === 'string') {
+        await revokeWorkerSession(prisma, payload.sid);
+      }
+    }
   }
+  clearWorkerAuthCookies(c);
   return c.json({ authenticated: false });
 });
 
@@ -340,10 +576,7 @@ app.post('/api/auth/change-password', requireAuth, async (c) => {
     },
   });
 
-  await prisma.refreshToken.updateMany({
-    where: { userId: user.id, revokedAt: null },
-    data: { revokedAt: new Date() },
-  });
+  await revokeWorkerSession(prisma, null, user.id);
 
   const tokens = await issueSessionTokens(c, updated.id, updated.tokenVersion);
   return c.json({
@@ -352,12 +585,20 @@ app.post('/api/auth/change-password', requireAuth, async (c) => {
   });
 });
 
+// Mount additive Security / Session Timeout / Secure Folder routes
+registerWorkerSecurityRoutes(app, requireAuth);
+
 // =========================================================================
 // FOLDER ROUTES
 // =========================================================================
 app.get('/api/folders', requireAuth, async (c) => {
   const prisma = c.get('prisma');
-  const folders = await prisma.folder.findMany({
+  const secureRoot = await ensureWorkerSecureFolderRoot(prisma);
+  const secureTreeIds = await getWorkerSecureTreeFolderIds(prisma);
+  const sfSession = await verifyWorkerSecureFolderSession(c, false);
+  const isSecureUnlocked = Boolean(sfSession);
+
+  const rawFolders = await prisma.folder.findMany({
     orderBy: { name: 'asc' },
     include: {
       _count: {
@@ -368,6 +609,21 @@ app.get('/api/folders', requireAuth, async (c) => {
       },
     },
   });
+
+  const folders = rawFolders
+    .filter((f) => {
+      if (f.id === secureRoot.id) return true;
+      if (secureTreeIds.has(f.id) && !isSecureUnlocked) return false;
+      return true;
+    })
+    .map((f) => ({
+      ...f,
+      _count:
+        f.id === secureRoot.id && !isSecureUnlocked
+          ? { files: 0, children: 0 }
+          : f._count,
+    }));
+
   return c.json({ folders });
 });
 
@@ -385,10 +641,24 @@ app.post('/api/folders', requireAuth, async (c) => {
 
   const { name, parentId = null } = parsed.data;
   const prisma = c.get('prisma');
+  await ensureWorkerSecureFolderRoot(prisma);
+
+  if (parentId === null && name.toUpperCase() === WORKER_SECURE_FOLDER_NAME) {
+    return c.json({ error: 'Only one SECURE FOLDER is allowed in Dafilemy.' }, 409);
+  }
 
   if (parentId) {
     const parent = await prisma.folder.findUnique({ where: { id: parentId } });
     if (!parent) return c.json({ error: 'Parent folder does not exist' }, 404);
+    if (await isWorkerFolderInSecureTree(prisma, parentId)) {
+      const sf = await verifyWorkerSecureFolderSession(c, true);
+      if (!sf) {
+        return c.json(
+          { error: 'Secure Folder is locked. Unlock it to create subfolders inside.', code: 'SECURE_FOLDER_LOCKED' },
+          403
+        );
+      }
+    }
   }
 
   const existing = await prisma.folder.findFirst({
@@ -409,6 +679,16 @@ app.get('/api/folders/:id', requireAuth, async (c) => {
   const prisma = c.get('prisma');
   const folder = await prisma.folder.findUnique({ where: { id: c.req.param('id') } });
   if (!folder) return c.json({ error: 'Folder not found' }, 404);
+
+  if (await isWorkerFolderInSecureTree(prisma, folder.id)) {
+    const sf = await verifyWorkerSecureFolderSession(c, true);
+    if (!sf) {
+      return c.json(
+        { error: 'Secure Folder is locked. Enter your Secure Folder password to view contents.', code: 'SECURE_FOLDER_LOCKED' },
+        403
+      );
+    }
+  }
 
   const breadcrumbs: Array<{ id: string; name: string }> = [];
   let cursor = folder.parentId;
@@ -442,6 +722,18 @@ app.patch('/api/folders/:id', requireAuth, async (c) => {
   const prisma = c.get('prisma');
   const folder = await prisma.folder.findUnique({ where: { id: c.req.param('id') } });
   if (!folder) return c.json({ error: 'Folder not found' }, 404);
+  if (folder.isSecureRoot) {
+    return c.json({ error: 'SECURE FOLDER cannot be renamed.' }, 403);
+  }
+  if (folder.parentId === null && parsed.data.name.toUpperCase() === WORKER_SECURE_FOLDER_NAME) {
+    return c.json({ error: 'The name SECURE FOLDER is reserved.' }, 409);
+  }
+  if (await isWorkerFolderInSecureTree(prisma, folder.id)) {
+    const sf = await verifyWorkerSecureFolderSession(c, true);
+    if (!sf) {
+      return c.json({ error: 'Secure Folder is locked.', code: 'SECURE_FOLDER_LOCKED' }, 403);
+    }
+  }
 
   const conflict = await prisma.folder.findFirst({
     where: {
@@ -471,6 +763,22 @@ app.post('/api/folders/:id/move', requireAuth, async (c) => {
   const prisma = c.get('prisma');
   const folder = await prisma.folder.findUnique({ where: { id } });
   if (!folder) return c.json({ error: 'Folder not found' }, 404);
+  if (folder.isSecureRoot) {
+    return c.json({ error: 'SECURE FOLDER cannot be moved.' }, 403);
+  }
+
+  if (
+    (await isWorkerFolderInSecureTree(prisma, folder.id)) ||
+    (await isWorkerFolderInSecureTree(prisma, targetParentId))
+  ) {
+    const sf = await verifyWorkerSecureFolderSession(c, true);
+    if (!sf) {
+      return c.json(
+        { error: 'Unlock Secure Folder to move folders into or out of it.', code: 'SECURE_FOLDER_LOCKED' },
+        403
+      );
+    }
+  }
 
   if (targetParentId) {
     const target = await prisma.folder.findUnique({ where: { id: targetParentId } });
@@ -515,6 +823,15 @@ app.delete('/api/folders/:id', requireAuth, async (c) => {
   const prisma = c.get('prisma');
   const rootFolder = await prisma.folder.findUnique({ where: { id } });
   if (!rootFolder) return c.json({ error: 'Folder not found' }, 404);
+  if (rootFolder.isSecureRoot) {
+    return c.json({ error: 'SECURE FOLDER cannot be deleted.' }, 403);
+  }
+  if (await isWorkerFolderInSecureTree(prisma, rootFolder.id)) {
+    const sf = await verifyWorkerSecureFolderSession(c, true);
+    if (!sf) {
+      return c.json({ error: 'Secure Folder is locked.', code: 'SECURE_FOLDER_LOCKED' }, 403);
+    }
+  }
 
   const allFolders = await prisma.folder.findMany({ select: { id: true, parentId: true } });
   const toDelete = new Set<string>([id]);
@@ -571,12 +888,30 @@ app.get('/api/files', requireAuth, async (c) => {
   const sortBy = c.req.query('sortBy') || 'createdAt';
   const sortOrder = c.req.query('sortOrder') === 'asc' ? 'asc' : 'desc';
 
+  const secureTreeIds = await getWorkerSecureTreeFolderIds(prisma);
   const where: Record<string, unknown> = {
     storageStatus: { in: ['ACTIVE', 'ARCHIVED'] },
   };
+  const andConditions: Record<string, unknown>[] = [];
 
-  if (folderId === 'root') where.folderId = null;
-  else if (folderId && folderId !== 'all') where.folderId = folderId;
+  if (folderId === 'root') {
+    where.folderId = null;
+  } else if (folderId && folderId !== 'all') {
+    if (secureTreeIds.has(folderId)) {
+      const sf = await verifyWorkerSecureFolderSession(c, true);
+      if (!sf) {
+        return c.json(
+          { error: 'Secure Folder is locked. Unlock it to view these files.', code: 'SECURE_FOLDER_LOCKED' },
+          403
+        );
+      }
+    }
+    where.folderId = folderId;
+  } else if (secureTreeIds.size > 0) {
+    andConditions.push({
+      OR: [{ folderId: null }, { folderId: { notIn: Array.from(secureTreeIds) } }],
+    });
+  }
 
   if (extension) where.extension = extension;
   if (coolingTier && ['HOT', 'WARM', 'COLD', 'ARCHIVED'].includes(coolingTier)) {
@@ -592,28 +927,32 @@ app.get('/api/files', requireAuth, async (c) => {
       in: ['js', 'ts', 'jsx', 'tsx', 'py', 'c', 'cpp', 'java', 'go', 'rs', 'php', 'sql', 'sh', 'bash', 'html', 'css'],
     };
   } else if (category === 'media') {
-    where.OR = [{ mimeType: { startsWith: 'audio/' } }, { mimeType: { startsWith: 'video/' } }];
+    andConditions.push({
+      OR: [{ mimeType: { startsWith: 'audio/' } }, { mimeType: { startsWith: 'video/' } }],
+    });
   }
 
   if (search) {
-    where.AND = [
-      {
-        OR: [
-          { name: { contains: search, mode: 'insensitive' } },
-          { extension: { contains: search, mode: 'insensitive' } },
-          {
-            notes: {
-              some: {
-                OR: [
-                  { title: { contains: search, mode: 'insensitive' } },
-                  { content: { contains: search, mode: 'insensitive' } },
-                ],
-              },
+    andConditions.push({
+      OR: [
+        { name: { contains: search, mode: 'insensitive' } },
+        { extension: { contains: search, mode: 'insensitive' } },
+        {
+          notes: {
+            some: {
+              OR: [
+                { title: { contains: search, mode: 'insensitive' } },
+                { content: { contains: search, mode: 'insensitive' } },
+              ],
             },
           },
-        ],
-      },
-    ];
+        },
+      ],
+    });
+  }
+
+  if (andConditions.length > 0) {
+    where.AND = andConditions;
   }
 
   const allowedSorts = new Set(['createdAt', 'name', 'size', 'lastAccessedAt', 'extension']);
@@ -671,6 +1010,15 @@ app.post('/api/files/upload/signature', requireAuth, async (c) => {
   if (folderId) {
     const folder = await prisma.folder.findUnique({ where: { id: folderId } });
     if (!folder) return c.json({ error: 'Target folder not found' }, 404);
+    if (await isWorkerFolderInSecureTree(prisma, folderId)) {
+      const sf = await verifyWorkerSecureFolderSession(c, true);
+      if (!sf) {
+        return c.json(
+          { error: 'Unlock Secure Folder before uploading files inside it.', code: 'SECURE_FOLDER_LOCKED' },
+          403
+        );
+      }
+    }
   }
 
   if (!allowDuplicate) {
@@ -778,6 +1126,12 @@ app.put('/api/files/upload/local/:fileId', requireAuth, async (c) => {
   if (!file || file.storageStatus !== 'PENDING') {
     return c.json({ error: 'Pending upload record not found' }, 404);
   }
+  if (await isWorkerFolderInSecureTree(prisma, file.folderId)) {
+    const sf = await verifyWorkerSecureFolderSession(c, true);
+    if (!sf) {
+      return c.json({ error: 'Secure Folder is locked.', code: 'SECURE_FOLDER_LOCKED' }, 403);
+    }
+  }
 
   const cfg = await getWorkerCoolingConfig(prisma, c.env);
   const rawBytes = new Uint8Array(await c.req.arrayBuffer());
@@ -840,6 +1194,12 @@ app.post('/api/files/upload/complete', requireAuth, async (c) => {
   const prisma = c.get('prisma');
   const file = await prisma.file.findUnique({ where: { id: parsed.data.fileId } });
   if (!file) return c.json({ error: 'Pending file record not found' }, 404);
+  if (await isWorkerFolderInSecureTree(prisma, file.folderId)) {
+    const sf = await verifyWorkerSecureFolderSession(c, true);
+    if (!sf) {
+      return c.json({ error: 'Secure Folder is locked.', code: 'SECURE_FOLDER_LOCKED' }, 403);
+    }
+  }
   if (file.cloudinaryPublicId !== parsed.data.publicId) {
     return c.json({ error: 'Public ID mismatch' }, 400);
   }
@@ -883,15 +1243,31 @@ app.post('/api/files/:id/stream-token', requireAuth, async (c) => {
   const prisma = c.get('prisma');
   const file = await prisma.file.findUnique({
     where: { id: c.req.param('id') },
-    select: { id: true, storageStatus: true },
+    select: { id: true, folderId: true, storageStatus: true },
   });
   if (!file || (file.storageStatus !== 'ACTIVE' && file.storageStatus !== 'ARCHIVED')) {
     return c.json({ error: 'File not found' }, 404);
   }
 
+  let sfSid: string | undefined;
+  if (await isWorkerFolderInSecureTree(prisma, file.folderId)) {
+    const sf = await verifyWorkerSecureFolderSession(c, true);
+    if (!sf) {
+      return c.json({ error: 'Secure Folder is locked.', code: 'SECURE_FOLDER_LOCKED' }, 403);
+    }
+    sfSid = sf.id;
+  }
+
   const authUser = c.get('authUser')!;
   const token = await signJwt(
-    { sub: authUser.id, tv: authUser.tokenVersion, type: 'stream', fid: file.id },
+    {
+      sub: authUser.id,
+      tv: authUser.tokenVersion,
+      type: 'stream',
+      fid: file.id,
+      ...(authUser.sessionId ? { sid: authUser.sessionId } : {}),
+      ...(sfSid ? { sfSid } : {}),
+    },
     c.env.JWT_SECRET,
     STREAM_TOKEN_TTL
   );
@@ -909,12 +1285,18 @@ app.get('/api/files/:id', requireAuth, async (c) => {
     where: { id: c.req.param('id') },
     select: {
       ...fileMetadataSelect,
-      notes: { orderBy: { updatedAt: 'desc' } },
+      notes: { where: { isDeleted: false }, orderBy: { updatedAt: 'desc' } },
       folder: { select: { id: true, name: true } },
     },
   });
   if (!file || file.storageStatus === 'FAILED' || file.storageStatus === 'DELETING') {
     return c.json({ error: 'File not found' }, 404);
+  }
+  if (await isWorkerFolderInSecureTree(prisma, file.folderId)) {
+    const sf = await verifyWorkerSecureFolderSession(c, true);
+    if (!sf) {
+      return c.json({ error: 'Secure Folder is locked.', code: 'SECURE_FOLDER_LOCKED' }, 403);
+    }
   }
   return c.json({ file });
 });
@@ -925,6 +1307,18 @@ app.get('/api/files/:id/preview', requireAuthOrStreamToken, async (c) => {
   const file = await prisma.file.findUnique({ where: { id: c.req.param('id') } });
   if (!file || (file.storageStatus !== 'ACTIVE' && file.storageStatus !== 'ARCHIVED')) {
     return c.json({ error: 'File not found or unavailable for preview' }, 404);
+  }
+  if (await isWorkerFolderInSecureTree(prisma, file.folderId)) {
+    const sfHeader = await verifyWorkerSecureFolderSession(c, true);
+    const sfClaimId = c.get('streamSfSessionId');
+    const authUser = c.get('authUser')!;
+    const sfClaim =
+      !sfHeader && sfClaimId
+        ? await verifyWorkerSecureFolderSessionById(prisma, authUser.id, sfClaimId)
+        : null;
+    if (!sfHeader && !sfClaim) {
+      return c.json({ error: 'Secure Folder is locked.', code: 'SECURE_FOLDER_LOCKED' }, 403);
+    }
   }
 
   await prisma.file.update({
@@ -1003,6 +1397,18 @@ app.get('/api/files/:id/download', requireAuthOrStreamToken, async (c) => {
   if (!file || (file.storageStatus !== 'ACTIVE' && file.storageStatus !== 'ARCHIVED')) {
     return c.json({ error: 'File not found' }, 404);
   }
+  if (await isWorkerFolderInSecureTree(prisma, file.folderId)) {
+    const sfHeader = await verifyWorkerSecureFolderSession(c, true);
+    const sfClaimId = c.get('streamSfSessionId');
+    const authUser = c.get('authUser')!;
+    const sfClaim =
+      !sfHeader && sfClaimId
+        ? await verifyWorkerSecureFolderSessionById(prisma, authUser.id, sfClaimId)
+        : null;
+    if (!sfHeader && !sfClaim) {
+      return c.json({ error: 'Secure Folder is locked.', code: 'SECURE_FOLDER_LOCKED' }, 403);
+    }
+  }
 
   await prisma.file.update({
     where: { id: file.id },
@@ -1049,9 +1455,13 @@ app.patch('/api/files/:id', requireAuth, async (c) => {
   const prisma = c.get('prisma');
   const existing = await prisma.file.findUnique({
     where: { id: c.req.param('id') },
-    select: { id: true, extension: true, mimeType: true },
+    select: { id: true, folderId: true, extension: true, mimeType: true },
   });
   if (!existing) return c.json({ error: 'File not found' }, 404);
+  if (await isWorkerFolderInSecureTree(prisma, existing.folderId)) {
+    const sf = await verifyWorkerSecureFolderSession(c, true);
+    if (!sf) return c.json({ error: 'Secure Folder is locked.', code: 'SECURE_FOLDER_LOCKED' }, 403);
+  }
 
   const ext = normalizeExtension(parsed.data.name) || existing.extension;
   const file = await prisma.file.update({
@@ -1072,13 +1482,32 @@ app.post('/api/files/:id/move', requireAuth, async (c) => {
   if (!parsed.success) return c.json({ error: 'Invalid folderId' }, 400);
 
   const prisma = c.get('prisma');
+  const existing = await prisma.file.findUnique({
+    where: { id: c.req.param('id') },
+    select: { id: true, folderId: true },
+  });
+  if (!existing) return c.json({ error: 'File not found' }, 404);
+
   if (parsed.data.folderId) {
     const folder = await prisma.folder.findUnique({ where: { id: parsed.data.folderId } });
     if (!folder) return c.json({ error: 'Destination folder not found' }, 404);
   }
 
+  if (
+    (await isWorkerFolderInSecureTree(prisma, existing.folderId)) ||
+    (await isWorkerFolderInSecureTree(prisma, parsed.data.folderId))
+  ) {
+    const sf = await verifyWorkerSecureFolderSession(c, true);
+    if (!sf) {
+      return c.json(
+        { error: 'Unlock Secure Folder to move files into or out of it.', code: 'SECURE_FOLDER_LOCKED' },
+        403
+      );
+    }
+  }
+
   const file = await prisma.file.update({
-    where: { id: c.req.param('id') },
+    where: { id: existing.id },
     data: { folderId: parsed.data.folderId },
     select: fileMetadataSelect,
   });
@@ -1091,12 +1520,17 @@ app.delete('/api/files/:id', requireAuth, async (c) => {
     where: { id: c.req.param('id') },
     select: {
       id: true,
+      folderId: true,
       storageProvider: true,
       cloudinaryPublicId: true,
       cloudinaryResourceType: true,
     },
   });
   if (!file) return c.json({ error: 'File not found' }, 404);
+  if (await isWorkerFolderInSecureTree(prisma, file.folderId)) {
+    const sf = await verifyWorkerSecureFolderSession(c, true);
+    if (!sf) return c.json({ error: 'Secure Folder is locked.', code: 'SECURE_FOLDER_LOCKED' }, 403);
+  }
 
   if (file.storageProvider === 'CLOUDINARY') {
     const cloudCfg = getWorkerCloudinaryConfig(c.env);
@@ -1120,12 +1554,21 @@ app.delete('/api/files/:id', requireAuth, async (c) => {
 });
 
 // =========================================================================
-// NOTES ROUTES
+// NOTES ROUTES (Existing file-attached notes + Samsung Notes-style module)
 // =========================================================================
 app.get('/api/files/:id/notes', requireAuth, async (c) => {
   const prisma = c.get('prisma');
+  const file = await prisma.file.findUnique({
+    where: { id: c.req.param('id') },
+    select: { id: true, folderId: true },
+  });
+  if (!file) return c.json({ error: 'File not found' }, 404);
+  if (await isWorkerFolderInSecureTree(prisma, file.folderId)) {
+    const sf = await verifyWorkerSecureFolderSession(c, true);
+    if (!sf) return c.json({ error: 'Secure Folder is locked.', code: 'SECURE_FOLDER_LOCKED' }, 403);
+  }
   const notes = await prisma.note.findMany({
-    where: { fileId: c.req.param('id') },
+    where: { fileId: file.id, isDeleted: false },
     orderBy: { updatedAt: 'desc' },
   });
   return c.json({ notes });
@@ -1146,40 +1589,26 @@ app.post('/api/files/:id/notes', requireAuth, async (c) => {
   const prisma = c.get('prisma');
   const file = await prisma.file.findUnique({
     where: { id: c.req.param('id') },
-    select: { id: true },
+    select: { id: true, folderId: true },
   });
   if (!file) return c.json({ error: 'File not found' }, 404);
+  if (await isWorkerFolderInSecureTree(prisma, file.folderId)) {
+    const sf = await verifyWorkerSecureFolderSession(c, true);
+    if (!sf) return c.json({ error: 'Secure Folder is locked.', code: 'SECURE_FOLDER_LOCKED' }, 403);
+  }
 
   const note = await prisma.note.create({
-    data: { fileId: file.id, title: parsed.data.title, content: parsed.data.content },
+    data: {
+      fileId: file.id,
+      title: parsed.data.title,
+      content: parsed.data.content,
+      excerpt: parsed.data.content.replace(/\s+/g, ' ').trim().slice(0, 220),
+    },
   });
   return c.json({ note }, 201);
 });
 
-app.patch('/api/notes/:id', requireAuth, async (c) => {
-  const body = await c.req.json().catch(() => ({}));
-  const parsed = z
-    .object({
-      title: z.string().trim().min(1).max(150).optional(),
-      content: z.string().max(50000).optional(),
-    })
-    .safeParse(body);
-  if (!parsed.success) return c.json({ error: 'Invalid note update' }, 400);
-
-  const prisma = c.get('prisma');
-  const note = await prisma.note.update({
-    where: { id: c.req.param('id') },
-    data: parsed.data,
-  });
-  return c.json({ note });
-});
-
-app.delete('/api/notes/:id', requireAuth, async (c) => {
-  const prisma = c.get('prisma');
-  const id = c.req.param('id');
-  await prisma.note.delete({ where: { id } });
-  return c.json({ deletedId: id });
-});
+registerWorkerNotesRoutes(app, requireAuth);
 
 // =========================================================================
 // STORAGE ANALYTICS & PHYSICAL POSTGRES -> CLOUDINARY COOLING CONTROLS
@@ -1236,13 +1665,19 @@ app.get('/api/storage/stats', requireAuth, async (c) => {
     else otherCount++;
   }
 
-  const recentUploads = [...activeFiles]
+  const secureTreeIds = await getWorkerSecureTreeFolderIds(prisma);
+  const sfSession = await verifyWorkerSecureFolderSession(c, false);
+  const visibleFiles = sfSession
+    ? activeFiles
+    : activeFiles.filter((f) => !f.folderId || !secureTreeIds.has(f.folderId));
+
+  const recentUploads = [...visibleFiles]
     .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime())
     .slice(0, 6);
-  const recentAccessed = [...activeFiles]
+  const recentAccessed = [...visibleFiles]
     .sort((a, b) => b.lastAccessedAt.getTime() - a.lastAccessedAt.getTime())
     .slice(0, 6);
-  const largestFiles = [...activeFiles].sort((a, b) => b.size - a.size).slice(0, 6);
+  const largestFiles = [...visibleFiles].sort((a, b) => b.size - a.size).slice(0, 6);
 
   const cloudCfg = getWorkerCloudinaryConfig(c.env);
   let providerQuota = {
@@ -1336,6 +1771,11 @@ app.post('/api/storage/files/:id/cool', requireAuth, async (c) => {
   const id = c.req.param('id');
   if (!id) return c.json({ error: 'File ID required' }, 400);
   const prisma = c.get('prisma');
+  const target = await prisma.file.findUnique({ where: { id }, select: { folderId: true } });
+  if (target && (await isWorkerFolderInSecureTree(prisma, target.folderId))) {
+    const sf = await verifyWorkerSecureFolderSession(c, true);
+    if (!sf) return c.json({ error: 'Secure Folder is locked.', code: 'SECURE_FOLDER_LOCKED' }, 403);
+  }
   try {
     const file = await offloadPrismaFileToCloudinary(prisma, c.env, id, 'COLD');
     return c.json({ file });
@@ -1351,6 +1791,11 @@ app.post('/api/storage/files/:id/warm', requireAuth, async (c) => {
   const id = c.req.param('id');
   if (!id) return c.json({ error: 'File ID required' }, 400);
   const prisma = c.get('prisma');
+  const target = await prisma.file.findUnique({ where: { id }, select: { folderId: true } });
+  if (target && (await isWorkerFolderInSecureTree(prisma, target.folderId))) {
+    const sf = await verifyWorkerSecureFolderSession(c, true);
+    if (!sf) return c.json({ error: 'Secure Folder is locked.', code: 'SECURE_FOLDER_LOCKED' }, 403);
+  }
   try {
     const file = await warmPrismaFileToPostgresHot(prisma, c.env, id);
     return c.json({ file });
@@ -1366,6 +1811,11 @@ app.post('/api/storage/files/:id/archive', requireAuth, async (c) => {
   const id = c.req.param('id');
   if (!id) return c.json({ error: 'File ID required' }, 400);
   const prisma = c.get('prisma');
+  const target = await prisma.file.findUnique({ where: { id }, select: { folderId: true } });
+  if (target && (await isWorkerFolderInSecureTree(prisma, target.folderId))) {
+    const sf = await verifyWorkerSecureFolderSession(c, true);
+    if (!sf) return c.json({ error: 'Secure Folder is locked.', code: 'SECURE_FOLDER_LOCKED' }, 403);
+  }
   const cloudCfg = getWorkerCloudinaryConfig(c.env);
   if (cloudCfg) {
     try {
@@ -1390,6 +1840,11 @@ app.post('/api/storage/files/:id/unarchive', requireAuth, async (c) => {
   const id = c.req.param('id');
   if (!id) return c.json({ error: 'File ID required' }, 400);
   const prisma = c.get('prisma');
+  const target = await prisma.file.findUnique({ where: { id }, select: { folderId: true } });
+  if (target && (await isWorkerFolderInSecureTree(prisma, target.folderId))) {
+    const sf = await verifyWorkerSecureFolderSession(c, true);
+    if (!sf) return c.json({ error: 'Secure Folder is locked.', code: 'SECURE_FOLDER_LOCKED' }, 403);
+  }
   try {
     const file = await warmPrismaFileToPostgresHot(prisma, c.env, id);
     return c.json({ file });
@@ -1443,6 +1898,11 @@ export default {
         }
 
         await prisma.refreshToken.deleteMany({
+          where: {
+            OR: [{ expiresAt: { lt: new Date() } }, { revokedAt: { lt: twoHoursAgo } }],
+          },
+        });
+        await prisma.secureFolderSession.deleteMany({
           where: {
             OR: [{ expiresAt: { lt: new Date() } }, { revokedAt: { lt: twoHoursAgo } }],
           },

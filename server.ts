@@ -24,17 +24,56 @@ import { hashPassword, sha256Hex, signJwt, verifyJwt, verifyPassword } from './s
 import { hasPostgresDatabase } from './src/server/prismaClient.ts';
 import {
   deleteLocalBlob,
+  ensureSecureFolderRoot,
+  getSecureTreeFolderIds,
+  isFolderInSecureTree,
   loadVault,
   offloadSingleFileToCloudinary,
   resolveSafeBlobPath,
   runCoolingPass,
   saveVault,
+  SECURE_FOLDER_NAME,
   seedStarterWorkspace,
+  stripHtmlToExcerpt,
   warmSingleFileToHotStorage,
   writeLocalBlob,
 } from './src/server/store.ts';
+import {
+  ACCESS_COOKIE_NAME,
+  clearAuthCookies,
+  evaluateMainSessionInactivity,
+  isCsrfSafeForMutation,
+  parseCookies,
+  REFRESH_COOKIE_NAME,
+  revokeSessionAndSecureSessions,
+  setAuthCookies,
+  verifySecureFolderSession,
+  verifySecureFolderSessionById,
+  type AuthedRequest,
+} from './src/server/securityMiddleware.ts';
+import { registerNotesRoutes } from './src/server/notesRoutes.ts';
+import { registerSecurityAndSecureFolderRoutes } from './src/server/secureFolderRoutes.ts';
 
-const PORT = Number(process.env.PORT) || 3000;
+function resolveServerPort(): number {
+  const args = process.argv.slice(2);
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (arg === '--port' && args[i + 1]) {
+      const parsed = Number(args[i + 1]);
+      if (Number.isInteger(parsed) && parsed > 0 && parsed < 65536) return parsed;
+    } else if (arg.startsWith('--port=')) {
+      const parsed = Number(arg.slice('--port='.length));
+      if (Number.isInteger(parsed) && parsed > 0 && parsed < 65536) return parsed;
+    }
+  }
+  if (process.env.NODE_ENV === 'production') {
+    const envPort = Number(process.env.PORT);
+    if (Number.isInteger(envPort) && envPort > 0 && envPort < 65536) return envPort;
+  }
+  return 3000;
+}
+
+const PORT = resolveServerPort();
 const ACCESS_TOKEN_TTL = 15 * 60; // 15 minutes
 const REFRESH_TOKEN_TTL = 7 * 24 * 60 * 60; // 7 days
 const STREAM_TOKEN_TTL = 10 * 60; // 10 minutes
@@ -43,10 +82,6 @@ const STREAM_TOKEN_TTL = 10 * 60; // 10 minutes
 const JWT_SECRET = process.env.JWT_SECRET?.trim() || crypto.randomBytes(32).toString('hex');
 const JWT_REFRESH_SECRET =
   process.env.JWT_REFRESH_SECRET?.trim() || crypto.randomBytes(32).toString('hex');
-
-interface AuthedRequest extends Request {
-  authUser?: { id: string; tokenVersion: number };
-}
 
 // Simple per-IP sliding window rate limiter for auth endpoints
 const rateLimitMap = new Map<string, { count: number; resetAt: number }>();
@@ -105,31 +140,40 @@ function verifyCurrentPassword(password: string): boolean {
   return verifyPassword(password, vault.user.passwordHash);
 }
 
-function issueSessionTokens(userId: string, tokenVersion: number) {
+function issueSessionTokens(userId: string, tokenVersion: number, existingSessionId?: string) {
   const vault = loadVault();
+  const sessionId = existingSessionId || crypto.randomUUID();
   const accessToken = signJwt(
-    { sub: userId, tv: tokenVersion, type: 'access' },
+    { sub: userId, tv: tokenVersion, type: 'access', sid: sessionId },
     JWT_SECRET,
     ACCESS_TOKEN_TTL
   );
   const refreshToken = signJwt(
-    { sub: userId, tv: tokenVersion, type: 'refresh', jti: crypto.randomUUID() },
+    { sub: userId, tv: tokenVersion, type: 'refresh', sid: sessionId, jti: crypto.randomUUID() },
     JWT_REFRESH_SECRET,
     REFRESH_TOKEN_TTL
   );
 
   const now = Date.now();
+  const nowIso = new Date(now).toISOString();
+  const timeoutMs = vault.securityConfig.inactivityTimeoutMinutes * 60 * 1000;
   vault.refreshTokens.push({
     id: crypto.randomUUID(),
     userId,
+    sessionId,
     tokenHash: sha256Hex(refreshToken),
     expiresAt: new Date(now + REFRESH_TOKEN_TTL * 1000).toISOString(),
+    lastActivityAt: nowIso,
+    inactivityExpiresAt: vault.securityConfig.autoLogoutEnabled
+      ? new Date(now + timeoutMs).toISOString()
+      : null,
+    browserSessionOnly: vault.securityConfig.logoutOnBrowserClose,
     revokedAt: null,
-    createdAt: new Date(now).toISOString(),
+    createdAt: nowIso,
   });
   saveVault(vault);
 
-  return { accessToken, refreshToken };
+  return { accessToken, refreshToken, sessionId };
 }
 
 function extractBearerToken(req: Request): string | null {
@@ -137,10 +181,17 @@ function extractBearerToken(req: Request): string | null {
   if (header && header.startsWith('Bearer ')) {
     return header.slice(7).trim();
   }
+  const cookies = parseCookies(req.headers.cookie);
+  if (cookies[ACCESS_COOKIE_NAME]) {
+    return cookies[ACCESS_COOKIE_NAME];
+  }
   return null;
 }
 
 function requireAuth(req: AuthedRequest, res: Response, next: NextFunction) {
+  if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method) && !isCsrfSafeForMutation(req)) {
+    return res.status(403).json({ error: 'Cross-origin request blocked' });
+  }
   const token = extractBearerToken(req);
   if (!token) {
     return res.status(401).json({ error: 'Authentication required' });
@@ -153,7 +204,20 @@ function requireAuth(req: AuthedRequest, res: Response, next: NextFunction) {
   if (!vault.user || vault.user.id !== payload.sub || vault.user.tokenVersion !== payload.tv) {
     return res.status(401).json({ error: 'Session has been revoked' });
   }
-  req.authUser = { id: vault.user.id, tokenVersion: vault.user.tokenVersion };
+
+  const sessionId = typeof payload.sid === 'string' ? payload.sid : null;
+  const inactivityCheck = evaluateMainSessionInactivity(vault, sessionId);
+  if (!inactivityCheck.valid) {
+    clearAuthCookies(res);
+    return res.status(401).json({
+      error: inactivityCheck.expiredByInactivity
+        ? 'Your session expired due to inactivity. Please log in again.'
+        : 'Session has been revoked or expired',
+      code: inactivityCheck.expiredByInactivity ? 'SESSION_INACTIVE_TIMEOUT' : 'SESSION_REVOKED',
+    });
+  }
+
+  req.authUser = { id: vault.user.id, tokenVersion: vault.user.tokenVersion, sessionId };
   return next();
 }
 
@@ -182,7 +246,36 @@ function requireAuthOrStreamToken(req: AuthedRequest, res: Response, next: NextF
   if (!vault.user || vault.user.id !== payload.sub || vault.user.tokenVersion !== payload.tv) {
     return res.status(401).json({ error: 'Session has been revoked' });
   }
-  req.authUser = { id: vault.user.id, tokenVersion: vault.user.tokenVersion };
+
+  const sessionId = typeof payload.sid === 'string' ? payload.sid : null;
+  const inactivityCheck = evaluateMainSessionInactivity(vault, sessionId);
+  if (!inactivityCheck.valid) {
+    clearAuthCookies(res);
+    return res.status(401).json({
+      error: 'Session expired due to inactivity',
+      code: 'SESSION_INACTIVE_TIMEOUT',
+    });
+  }
+
+  // Enforce Secure Folder authorization even for stream tokens!
+  const file = vault.files.find((f) => f.id === fileId);
+  if (file && isFolderInSecureTree(vault, file.folderId)) {
+    const sfSid = typeof payload.sfSid === 'string' ? payload.sfSid : null;
+    const okByStreamClaim = sfSid
+      ? verifySecureFolderSessionById(vault, sfSid, vault.user.id, sessionId)
+      : false;
+    req.authUser = { id: vault.user.id, tokenVersion: vault.user.tokenVersion, sessionId };
+    const okByHeaderOrCookie = Boolean(verifySecureFolderSession(req, vault, false));
+    if (!okByStreamClaim && !okByHeaderOrCookie) {
+      return res.status(403).json({
+        error: 'Secure Folder is locked. Unlock Secure Folder to access this file.',
+        code: 'SECURE_FOLDER_LOCKED',
+      });
+    }
+    return next();
+  }
+
+  req.authUser = { id: vault.user.id, tokenVersion: vault.user.tokenVersion, sessionId };
   return next();
 }
 
@@ -215,6 +308,12 @@ async function createApp() {
       const file = vault.files.find((f) => f.id === fileId);
       if (!file || file.storageStatus !== 'PENDING') {
         return res.status(404).json({ error: 'Pending upload record not found' });
+      }
+      if (isFolderInSecureTree(vault, file.folderId) && !verifySecureFolderSession(req, vault, true)) {
+        return res.status(403).json({
+          error: 'Secure Folder must be unlocked to upload files into it',
+          code: 'SECURE_FOLDER_LOCKED',
+        });
       }
 
       const body = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
@@ -263,7 +362,7 @@ async function createApp() {
     }
   );
 
-  app.use(express.json({ limit: '2mb' }));
+  app.use(express.json({ limit: '6mb' }));
 
   // =========================================================================
   // HEALTH & SYSTEM
@@ -297,7 +396,13 @@ async function createApp() {
         payload.sub === vault.user.id &&
         payload.tv === vault.user.tokenVersion
       ) {
-        authenticated = true;
+        const sid = typeof payload.sid === 'string' ? payload.sid : null;
+        const evalRes = evaluateMainSessionInactivity(vault, sid);
+        if (evalRes.valid) {
+          authenticated = true;
+        } else {
+          clearAuthCookies(res);
+        }
       }
     }
 
@@ -342,6 +447,7 @@ async function createApp() {
       updatedAt: now,
     };
 
+    ensureSecureFolderRoot(vault);
     if (parsed.data.seedSamples) {
       seedStarterWorkspace(vault);
     } else {
@@ -349,10 +455,12 @@ async function createApp() {
     }
 
     const tokens = issueSessionTokens(userId, 1);
+    setAuthCookies(res, tokens.accessToken, tokens.refreshToken, vault.securityConfig.logoutOnBrowserClose);
     return res.status(201).json({
       authenticated: true,
       accessToken: tokens.accessToken,
       refreshToken: tokens.refreshToken,
+      sessionId: tokens.sessionId,
     });
   });
 
@@ -372,27 +480,35 @@ async function createApp() {
       return res.status(401).json({ error: 'Invalid master password' });
     }
 
+    ensureSecureFolderRoot(vault);
     const tokens = issueSessionTokens(vault.user.id, vault.user.tokenVersion);
+    setAuthCookies(res, tokens.accessToken, tokens.refreshToken, vault.securityConfig.logoutOnBrowserClose);
     return res.json({
       authenticated: true,
       accessToken: tokens.accessToken,
       refreshToken: tokens.refreshToken,
+      sessionId: tokens.sessionId,
     });
   });
 
   app.post('/api/auth/refresh', (req, res) => {
-    const parsed = z.object({ refreshToken: z.string().min(1) }).safeParse(req.body);
-    if (!parsed.success) {
+    const cookies = parseCookies(req.headers.cookie);
+    const rawRefresh =
+      typeof req.body?.refreshToken === 'string' && req.body.refreshToken.length > 0
+        ? req.body.refreshToken
+        : cookies[REFRESH_COOKIE_NAME] || '';
+    if (!rawRefresh) {
       return res.status(401).json({ error: 'Refresh token missing' });
     }
 
-    const payload = verifyJwt(parsed.data.refreshToken, JWT_REFRESH_SECRET);
+    const payload = verifyJwt(rawRefresh, JWT_REFRESH_SECRET);
     if (!payload || payload.type !== 'refresh') {
+      clearAuthCookies(res);
       return res.status(401).json({ error: 'Invalid refresh token' });
     }
 
     const vault = loadVault();
-    const tokenHash = sha256Hex(parsed.data.refreshToken);
+    const tokenHash = sha256Hex(rawRefresh);
     const stored = vault.refreshTokens.find((t) => t.tokenHash === tokenHash);
 
     if (
@@ -403,31 +519,76 @@ async function createApp() {
       vault.user.id !== stored.userId ||
       vault.user.tokenVersion !== payload.tv
     ) {
+      clearAuthCookies(res);
       return res.status(401).json({ error: 'Refresh token expired or revoked' });
     }
 
+    // Enforce backend inactivity timeout on refresh too!
+    const evalRes = evaluateMainSessionInactivity(vault, stored.sessionId);
+    if (!evalRes.valid) {
+      clearAuthCookies(res);
+      return res.status(401).json({
+        error: 'Session expired due to inactivity',
+        code: 'SESSION_INACTIVE_TIMEOUT',
+      });
+    }
+
+    // Preserve previous lastActivityAt across silent token refresh so token rotation never cheats inactivity timeout
+    const preservedLastActivity = stored.lastActivityAt;
+    const preservedInactivityExpires = stored.inactivityExpiresAt;
     stored.revokedAt = new Date().toISOString();
     saveVault(vault);
 
-    const tokens = issueSessionTokens(vault.user.id, vault.user.tokenVersion);
+    const tokens = issueSessionTokens(vault.user.id, vault.user.tokenVersion, stored.sessionId);
+    const newest = vault.refreshTokens.find((t) => t.tokenHash === sha256Hex(tokens.refreshToken));
+    if (newest) {
+      newest.lastActivityAt = preservedLastActivity;
+      newest.inactivityExpiresAt = preservedInactivityExpires;
+      saveVault(vault);
+    }
+
+    setAuthCookies(res, tokens.accessToken, tokens.refreshToken, vault.securityConfig.logoutOnBrowserClose);
     return res.json({
       authenticated: true,
       accessToken: tokens.accessToken,
       refreshToken: tokens.refreshToken,
+      sessionId: tokens.sessionId,
     });
   });
 
   app.post('/api/auth/logout', (req, res) => {
-    const refreshToken = typeof req.body?.refreshToken === 'string' ? req.body.refreshToken : null;
+    const vault = loadVault();
+    const cookies = parseCookies(req.headers.cookie);
+    const refreshToken =
+      typeof req.body?.refreshToken === 'string' && req.body.refreshToken.length > 0
+        ? req.body.refreshToken
+        : cookies[REFRESH_COOKIE_NAME] || null;
+    const accessToken = extractBearerToken(req);
+
+    let sessionIdToRevoke: string | null = null;
     if (refreshToken) {
-      const vault = loadVault();
       const tokenHash = sha256Hex(refreshToken);
       const record = vault.refreshTokens.find((t) => t.tokenHash === tokenHash && !t.revokedAt);
       if (record) {
+        sessionIdToRevoke = record.sessionId;
         record.revokedAt = new Date().toISOString();
-        saveVault(vault);
       }
     }
+    if (!sessionIdToRevoke && accessToken) {
+      const payload = verifyJwt(accessToken, JWT_SECRET);
+      if (payload && typeof payload.sid === 'string') {
+        sessionIdToRevoke = payload.sid;
+      }
+    }
+
+    if (sessionIdToRevoke) {
+      revokeSessionAndSecureSessions(vault, sessionIdToRevoke, false);
+    } else {
+      // Fallback: revoke any active Secure Folder sessions on explicit logout
+      revokeSessionAndSecureSessions(vault, null, true);
+    }
+
+    clearAuthCookies(res);
     res.json({ authenticated: false });
   });
 
@@ -463,41 +624,62 @@ async function createApp() {
     vault.user.tokenVersion += 1;
     vault.user.updatedAt = now;
 
-    for (const rt of vault.refreshTokens) {
-      if (!rt.revokedAt) rt.revokedAt = now;
-    }
-    saveVault(vault);
+    revokeSessionAndSecureSessions(vault, null, true);
 
     const tokens = issueSessionTokens(vault.user.id, vault.user.tokenVersion);
+    setAuthCookies(res, tokens.accessToken, tokens.refreshToken, vault.securityConfig.logoutOnBrowserClose);
     return res.json({
       message: 'Master password updated and previous sessions revoked',
       accessToken: tokens.accessToken,
       refreshToken: tokens.refreshToken,
+      sessionId: tokens.sessionId,
     });
   });
 
   // =========================================================================
   // FOLDER ROUTES
   // =========================================================================
-  app.get('/api/folders', requireAuth, (_req, res) => {
+  app.get('/api/folders', requireAuth, (req: AuthedRequest, res: Response) => {
     const vault = loadVault();
-    const folders = [...vault.folders]
-      .sort((a, b) => a.name.localeCompare(b.name))
-      .map((f) => ({
-        ...f,
-        _count: {
-          files: vault.files.filter(
-            (file) =>
-              file.folderId === f.id &&
-              (file.storageStatus === 'ACTIVE' || file.storageStatus === 'ARCHIVED')
-          ).length,
-          children: vault.folders.filter((child) => child.parentId === f.id).length,
-        },
-      }));
+    ensureSecureFolderRoot(vault);
+    const sfUnlocked = Boolean(verifySecureFolderSession(req, vault, false));
+    const secureTreeIds = getSecureTreeFolderIds(vault);
+
+    const visibleFolders = vault.folders.filter((f) => {
+      if (f.isSecureRoot) return true;
+      if (secureTreeIds.has(f.id) && !sfUnlocked) return false;
+      return true;
+    });
+
+    const folders = [...visibleFolders]
+      .sort((a, b) => {
+        if (a.isSecureRoot && !b.isSecureRoot) return 1;
+        if (!a.isSecureRoot && b.isSecureRoot) return -1;
+        return a.name.localeCompare(b.name);
+      })
+      .map((f) => {
+        const isSecure = secureTreeIds.has(f.id);
+        const isLockedRoot = Boolean(f.isSecureRoot && !sfUnlocked);
+        return {
+          ...f,
+          isInsideSecure: isSecure,
+          locked: isLockedRoot,
+          _count: isLockedRoot
+            ? { files: 0, children: 0 }
+            : {
+                files: vault.files.filter(
+                  (file) =>
+                    file.folderId === f.id &&
+                    (file.storageStatus === 'ACTIVE' || file.storageStatus === 'ARCHIVED')
+                ).length,
+                children: vault.folders.filter((child) => child.parentId === f.id).length,
+              },
+        };
+      });
     res.json({ folders });
   });
 
-  app.post('/api/folders', requireAuth, (req, res) => {
+  app.post('/api/folders', requireAuth, (req: AuthedRequest, res: Response) => {
     const parsed = z
       .object({
         name: z.string().trim().min(1, 'Folder name is required').max(100),
@@ -512,8 +694,22 @@ async function createApp() {
     const { name, parentId = null } = parsed.data;
     const vault = loadVault();
 
-    if (parentId && !vault.folders.some((f) => f.id === parentId)) {
-      return res.status(404).json({ error: 'Parent folder does not exist' });
+    if (parentId === null && name.toUpperCase() === SECURE_FOLDER_NAME) {
+      return res.status(409).json({
+        error: 'SECURE FOLDER is a reserved system folder and only one Secure Folder may exist.',
+      });
+    }
+
+    if (parentId) {
+      if (!vault.folders.some((f) => f.id === parentId)) {
+        return res.status(404).json({ error: 'Parent folder does not exist' });
+      }
+      if (isFolderInSecureTree(vault, parentId) && !verifySecureFolderSession(req, vault, true)) {
+        return res.status(403).json({
+          error: 'Unlock Secure Folder before creating subfolders inside it.',
+          code: 'SECURE_FOLDER_LOCKED',
+        });
+      }
     }
 
     const conflict = vault.folders.find(
@@ -530,6 +726,7 @@ async function createApp() {
       id: crypto.randomUUID(),
       name,
       parentId,
+      isSecureRoot: false,
       createdAt: now,
       updatedAt: now,
     };
@@ -537,14 +734,26 @@ async function createApp() {
     saveVault(vault);
 
     return res.status(201).json({
-      folder: { ...folder, _count: { files: 0, children: 0 } },
+      folder: {
+        ...folder,
+        isInsideSecure: isFolderInSecureTree(vault, folder.id),
+        locked: false,
+        _count: { files: 0, children: 0 },
+      },
     });
   });
 
-  app.get('/api/folders/:id', requireAuth, (req, res) => {
+  app.get('/api/folders/:id', requireAuth, (req: AuthedRequest, res: Response) => {
     const vault = loadVault();
     const folder = vault.folders.find((f) => f.id === req.params.id);
     if (!folder) return res.status(404).json({ error: 'Folder not found' });
+
+    if (isFolderInSecureTree(vault, folder.id) && !verifySecureFolderSession(req, vault, true)) {
+      return res.status(403).json({
+        error: 'Secure Folder is locked. Password verification required.',
+        code: 'SECURE_FOLDER_LOCKED',
+      });
+    }
 
     const breadcrumbs: Array<{ id: string; name: string }> = [];
     let currentParentId = folder.parentId;
@@ -573,7 +782,7 @@ async function createApp() {
     return res.json({ folder: { ...folder, children, files }, breadcrumbs });
   });
 
-  app.patch('/api/folders/:id', requireAuth, (req, res) => {
+  app.patch('/api/folders/:id', requireAuth, (req: AuthedRequest, res: Response) => {
     const parsed = z.object({ name: z.string().trim().min(1).max(100) }).safeParse(req.body);
     if (!parsed.success) {
       return res.status(400).json({ error: 'Valid folder name is required' });
@@ -582,6 +791,19 @@ async function createApp() {
     const vault = loadVault();
     const folder = vault.folders.find((f) => f.id === req.params.id);
     if (!folder) return res.status(404).json({ error: 'Folder not found' });
+
+    if (folder.isSecureRoot) {
+      return res.status(403).json({ error: 'SECURE FOLDER cannot be renamed.' });
+    }
+    if (isFolderInSecureTree(vault, folder.id) && !verifySecureFolderSession(req, vault, true)) {
+      return res.status(403).json({
+        error: 'Unlock Secure Folder before renaming protected subfolders.',
+        code: 'SECURE_FOLDER_LOCKED',
+      });
+    }
+    if (folder.parentId === null && parsed.data.name.toUpperCase() === SECURE_FOLDER_NAME) {
+      return res.status(409).json({ error: 'SECURE FOLDER is a reserved system folder name.' });
+    }
 
     const conflict = vault.folders.find(
       (f) =>
@@ -599,7 +821,7 @@ async function createApp() {
     return res.json({ folder });
   });
 
-  app.post('/api/folders/:id/move', requireAuth, (req, res) => {
+  app.post('/api/folders/:id/move', requireAuth, (req: AuthedRequest, res: Response) => {
     const parsed = z
       .object({ targetParentId: z.string().uuid().nullable() })
       .safeParse(req.body);
@@ -616,6 +838,19 @@ async function createApp() {
     const vault = loadVault();
     const folder = vault.folders.find((f) => f.id === id);
     if (!folder) return res.status(404).json({ error: 'Folder not found' });
+
+    if (folder.isSecureRoot) {
+      return res.status(403).json({ error: 'SECURE FOLDER root cannot be moved.' });
+    }
+
+    const touchesSecure =
+      isFolderInSecureTree(vault, folder.id) || isFolderInSecureTree(vault, targetParentId);
+    if (touchesSecure && !verifySecureFolderSession(req, vault, true)) {
+      return res.status(403).json({
+        error: 'Unlock Secure Folder before moving folders into or out of Secure Folder.',
+        code: 'SECURE_FOLDER_LOCKED',
+      });
+    }
 
     if (targetParentId) {
       const target = vault.folders.find((f) => f.id === targetParentId);
@@ -654,11 +889,21 @@ async function createApp() {
     return res.json({ folder });
   });
 
-  app.delete('/api/folders/:id', requireAuth, async (req, res) => {
+  app.delete('/api/folders/:id', requireAuth, async (req: AuthedRequest, res: Response) => {
     const { id } = req.params;
     const vault = loadVault();
     const rootFolder = vault.folders.find((f) => f.id === id);
     if (!rootFolder) return res.status(404).json({ error: 'Folder not found' });
+
+    if (rootFolder.isSecureRoot) {
+      return res.status(403).json({ error: 'SECURE FOLDER cannot be deleted.' });
+    }
+    if (isFolderInSecureTree(vault, rootFolder.id) && !verifySecureFolderSession(req, vault, true)) {
+      return res.status(403).json({
+        error: 'Unlock Secure Folder before deleting protected subfolders.',
+        code: 'SECURE_FOLDER_LOCKED',
+      });
+    }
 
     const folderIdsToDelete = new Set<string>([id]);
     let added = true;
@@ -688,7 +933,7 @@ async function createApp() {
     const deletedFileIds = new Set(filesToDelete.map((f) => f.id));
     vault.folders = vault.folders.filter((f) => !folderIdsToDelete.has(f.id));
     vault.files = vault.files.filter((f) => !deletedFileIds.has(f.id));
-    vault.notes = vault.notes.filter((n) => !deletedFileIds.has(n.fileId));
+    vault.notes = vault.notes.filter((n) => !n.fileId || !deletedFileIds.has(n.fileId));
     vault.uploadJobs = vault.uploadJobs.filter((j) => !deletedFileIds.has(j.fileId));
     saveVault(vault);
 
@@ -702,7 +947,7 @@ async function createApp() {
   // =========================================================================
   // FILE ROUTES & ZERO-DOWNLOAD PREVIEW STREAMING
   // =========================================================================
-  app.get('/api/files', requireAuth, (req, res) => {
+  app.get('/api/files', requireAuth, (req: AuthedRequest, res: Response) => {
     const vault = loadVault();
     const page = Math.max(1, Number(req.query.page) || 1);
     const limit = Math.min(100, Math.max(1, Number(req.query.limit) || 50));
@@ -715,6 +960,18 @@ async function createApp() {
     const category = typeof req.query.category === 'string' ? req.query.category.trim() : '';
     const sortBy = typeof req.query.sortBy === 'string' ? req.query.sortBy : 'createdAt';
     const sortOrder = req.query.sortOrder === 'asc' ? 'asc' : 'desc';
+
+    const secureTreeIds = getSecureTreeFolderIds(vault);
+    const requestingSecureFolder = Boolean(
+      folderId && folderId !== 'root' && folderId !== 'all' && secureTreeIds.has(folderId)
+    );
+
+    if (requestingSecureFolder && !verifySecureFolderSession(req, vault, true)) {
+      return res.status(403).json({
+        error: 'Secure Folder is locked. Password verification required.',
+        code: 'SECURE_FOLDER_LOCKED',
+      });
+    }
 
     const docExts = new Set(['pdf', 'md', 'mdx', 'txt', 'csv', 'json', 'xml']);
     const codeExts = new Set([
@@ -729,6 +986,9 @@ async function createApp() {
       filtered = filtered.filter((f) => f.folderId === null);
     } else if (folderId && folderId !== 'all') {
       filtered = filtered.filter((f) => f.folderId === folderId);
+    } else {
+      // Never leak Secure Folder files into general 'All Files' listing
+      filtered = filtered.filter((f) => !f.folderId || !secureTreeIds.has(f.folderId));
     }
 
     if (extension) {
@@ -817,8 +1077,16 @@ async function createApp() {
       });
     }
 
-    if (folderId && !vault.folders.some((f) => f.id === folderId)) {
-      return res.status(404).json({ error: 'Target folder not found' });
+    if (folderId) {
+      if (!vault.folders.some((f) => f.id === folderId)) {
+        return res.status(404).json({ error: 'Target folder not found' });
+      }
+      if (isFolderInSecureTree(vault, folderId) && !verifySecureFolderSession(req as AuthedRequest, vault, true)) {
+        return res.status(403).json({
+          error: 'Unlock Secure Folder before uploading files into it.',
+          code: 'SECURE_FOLDER_LOCKED',
+        });
+      }
     }
 
     if (!allowDuplicate) {
@@ -1022,10 +1290,25 @@ async function createApp() {
     if (!file || (file.storageStatus !== 'ACTIVE' && file.storageStatus !== 'ARCHIVED')) {
       return res.status(404).json({ error: 'File not found' });
     }
+
+    let sfSessionId: string | undefined;
+    if (isFolderInSecureTree(vault, file.folderId)) {
+      const sfSession = verifySecureFolderSession(req, vault, true);
+      if (!sfSession) {
+        return res.status(403).json({
+          error: 'Secure Folder is locked. Password verification required to access this file.',
+          code: 'SECURE_FOLDER_LOCKED',
+        });
+      }
+      sfSessionId = sfSession.id;
+    }
+
     const token = signJwt(
       {
         sub: req.authUser!.id,
         tv: req.authUser!.tokenVersion,
+        sid: req.authUser!.sessionId ?? undefined,
+        sfSid: sfSessionId,
         type: 'stream',
         fid: file.id,
       },
@@ -1039,11 +1322,17 @@ async function createApp() {
     });
   });
 
-  app.get('/api/files/:id', requireAuth, (req, res) => {
+  app.get('/api/files/:id', requireAuth, (req: AuthedRequest, res: Response) => {
     const vault = loadVault();
     const file = vault.files.find((f) => f.id === req.params.id);
     if (!file || file.storageStatus === 'FAILED' || file.storageStatus === 'DELETING') {
       return res.status(404).json({ error: 'File not found' });
+    }
+    if (isFolderInSecureTree(vault, file.folderId) && !verifySecureFolderSession(req, vault, true)) {
+      return res.status(403).json({
+        error: 'Secure Folder is locked. Unlock Secure Folder to inspect this file.',
+        code: 'SECURE_FOLDER_LOCKED',
+      });
     }
     const notes = vault.notes
       .filter((n) => n.fileId === file.id)
@@ -1203,7 +1492,7 @@ async function createApp() {
     return fs.createReadStream(blobPath).pipe(res);
   });
 
-  app.patch('/api/files/:id', requireAuth, (req, res) => {
+  app.patch('/api/files/:id', requireAuth, (req: AuthedRequest, res: Response) => {
     const parsed = z.object({ name: z.string().trim().min(1).max(255) }).safeParse(req.body);
     if (!parsed.success) {
       return res.status(400).json({ error: 'Valid file name is required' });
@@ -1212,6 +1501,13 @@ async function createApp() {
     const vault = loadVault();
     const file = vault.files.find((f) => f.id === req.params.id);
     if (!file) return res.status(404).json({ error: 'File not found' });
+
+    if (isFolderInSecureTree(vault, file.folderId) && !verifySecureFolderSession(req, vault, true)) {
+      return res.status(403).json({
+        error: 'Unlock Secure Folder before renaming protected files.',
+        code: 'SECURE_FOLDER_LOCKED',
+      });
+    }
 
     const ext = normalizeExtension(parsed.data.name) || file.extension;
     file.name = parsed.data.name;
@@ -1228,7 +1524,7 @@ async function createApp() {
     });
   });
 
-  app.post('/api/files/:id/move', requireAuth, (req, res) => {
+  app.post('/api/files/:id/move', requireAuth, (req: AuthedRequest, res: Response) => {
     const parsed = z.object({ folderId: z.string().uuid().nullable() }).safeParse(req.body);
     if (!parsed.success) {
       return res.status(400).json({ error: 'Invalid folderId' });
@@ -1240,6 +1536,16 @@ async function createApp() {
 
     if (parsed.data.folderId && !vault.folders.some((f) => f.id === parsed.data.folderId)) {
       return res.status(404).json({ error: 'Destination folder not found' });
+    }
+
+    const touchesSecure =
+      isFolderInSecureTree(vault, file.folderId) ||
+      isFolderInSecureTree(vault, parsed.data.folderId);
+    if (touchesSecure && !verifySecureFolderSession(req, vault, true)) {
+      return res.status(403).json({
+        error: 'Unlock Secure Folder before moving files into or out of Secure Folder.',
+        code: 'SECURE_FOLDER_LOCKED',
+      });
     }
 
     file.folderId = parsed.data.folderId;
@@ -1254,12 +1560,19 @@ async function createApp() {
     });
   });
 
-  app.delete('/api/files/:id', requireAuth, async (req, res) => {
+  app.delete('/api/files/:id', requireAuth, async (req: AuthedRequest, res: Response) => {
     const vault = loadVault();
     const idx = vault.files.findIndex((f) => f.id === req.params.id);
     if (idx === -1) return res.status(404).json({ error: 'File not found' });
 
     const file = vault.files[idx];
+    if (isFolderInSecureTree(vault, file.folderId) && !verifySecureFolderSession(req, vault, true)) {
+      return res.status(403).json({
+        error: 'Unlock Secure Folder before deleting protected files.',
+        code: 'SECURE_FOLDER_LOCKED',
+      });
+    }
+
     if (file.storageProvider === 'CLOUDINARY') {
       const cloudCfg = getCloudinaryConfig();
       if (cloudCfg) {
@@ -1280,6 +1593,8 @@ async function createApp() {
 
     vault.files.splice(idx, 1);
     vault.notes = vault.notes.filter((n) => n.fileId !== file.id);
+    vault.noteAttachments = vault.noteAttachments.filter((a) => a.fileId !== file.id);
+    vault.pdfAnnotations = vault.pdfAnnotations.filter((a) => a.fileId !== file.id);
     vault.uploadJobs = vault.uploadJobs.filter((j) => j.fileId !== file.id);
     saveVault(vault);
 
@@ -1287,17 +1602,24 @@ async function createApp() {
   });
 
   // =========================================================================
-  // NOTES ROUTES
+  // FILE-ATTACHED NOTES ROUTES (Preserved + Secure Folder protected)
   // =========================================================================
-  app.get('/api/files/:id/notes', requireAuth, (req, res) => {
+  app.get('/api/files/:id/notes', requireAuth, (req: AuthedRequest, res: Response) => {
     const vault = loadVault();
+    const file = vault.files.find((f) => f.id === req.params.id);
+    if (file && isFolderInSecureTree(vault, file.folderId) && !verifySecureFolderSession(req, vault, true)) {
+      return res.status(403).json({
+        error: 'Unlock Secure Folder to view notes for this protected file.',
+        code: 'SECURE_FOLDER_LOCKED',
+      });
+    }
     const notes = vault.notes
-      .filter((n) => n.fileId === req.params.id)
+      .filter((n) => n.fileId === req.params.id && !n.isDeleted)
       .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
     res.json({ notes });
   });
 
-  app.post('/api/files/:id/notes', requireAuth, (req, res) => {
+  app.post('/api/files/:id/notes', requireAuth, (req: AuthedRequest, res: Response) => {
     const parsed = z
       .object({
         title: z.string().trim().min(1, 'Title is required').max(150),
@@ -1309,16 +1631,36 @@ async function createApp() {
     }
 
     const vault = loadVault();
-    if (!vault.files.some((f) => f.id === req.params.id)) {
+    const file = vault.files.find((f) => f.id === req.params.id);
+    if (!file) {
       return res.status(404).json({ error: 'File not found' });
+    }
+    if (isFolderInSecureTree(vault, file.folderId) && !verifySecureFolderSession(req, vault, true)) {
+      return res.status(403).json({
+        error: 'Unlock Secure Folder to add notes to this protected file.',
+        code: 'SECURE_FOLDER_LOCKED',
+      });
     }
 
     const now = new Date().toISOString();
     const note = {
       id: crypto.randomUUID(),
       fileId: req.params.id,
+      notebookId: null,
+      sourcePdfFileId: null,
       title: parsed.data.title,
       content: parsed.data.content,
+      contentHtml: parsed.data.content ? `<p>${parsed.data.content.replace(/</g, '&lt;')}</p>` : '',
+      checklistJson: null,
+      excerpt: stripHtmlToExcerpt('', parsed.data.content),
+      noteType: 'TEXT' as const,
+      color: '#111722',
+      isPinned: false,
+      isFavorite: false,
+      isArchived: false,
+      isDeleted: false,
+      deletedAt: null,
+      version: 1,
       createdAt: now,
       updatedAt: now,
     };
@@ -1327,36 +1669,9 @@ async function createApp() {
     return res.status(201).json({ note });
   });
 
-  app.patch('/api/notes/:id', requireAuth, (req, res) => {
-    const parsed = z
-      .object({
-        title: z.string().trim().min(1).max(150).optional(),
-        content: z.string().max(50000).optional(),
-      })
-      .safeParse(req.body);
-    if (!parsed.success) {
-      return res.status(400).json({ error: 'Invalid note update' });
-    }
-
-    const vault = loadVault();
-    const note = vault.notes.find((n) => n.id === req.params.id);
-    if (!note) return res.status(404).json({ error: 'Note not found' });
-
-    if (parsed.data.title !== undefined) note.title = parsed.data.title;
-    if (parsed.data.content !== undefined) note.content = parsed.data.content;
-    note.updatedAt = new Date().toISOString();
-    saveVault(vault);
-    return res.json({ note });
-  });
-
-  app.delete('/api/notes/:id', requireAuth, (req, res) => {
-    const vault = loadVault();
-    const idx = vault.notes.findIndex((n) => n.id === req.params.id);
-    if (idx === -1) return res.status(404).json({ error: 'Note not found' });
-    vault.notes.splice(idx, 1);
-    saveVault(vault);
-    return res.json({ deletedId: req.params.id });
-  });
+  // Mount additive Samsung Notes module routes & Security/Secure Folder routes
+  registerNotesRoutes(app, requireAuth);
+  registerSecurityAndSecureFolderRoutes(app, requireAuth);
 
   // =========================================================================
   // STORAGE ANALYTICS & LOGICAL COOLING ENGINE
@@ -1411,13 +1726,19 @@ async function createApp() {
       else otherCount++;
     }
 
-    const recentUploads = [...activeFiles]
+    const sfUnlocked = Boolean(verifySecureFolderSession(req as AuthedRequest, vault, false));
+    const secureTreeIds = getSecureTreeFolderIds(vault);
+    const listableFiles = sfUnlocked
+      ? activeFiles
+      : activeFiles.filter((f) => !f.folderId || !secureTreeIds.has(f.folderId));
+
+    const recentUploads = [...listableFiles]
       .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
       .slice(0, 6);
-    const recentAccessed = [...activeFiles]
+    const recentAccessed = [...listableFiles]
       .sort((a, b) => b.lastAccessedAt.localeCompare(a.lastAccessedAt))
       .slice(0, 6);
-    const largestFiles = [...activeFiles].sort((a, b) => b.size - a.size).slice(0, 6);
+    const largestFiles = [...listableFiles].sort((a, b) => b.size - a.size).slice(0, 6);
 
     const cloudCfg = getCloudinaryConfig();
     let providerQuota = {
@@ -1512,10 +1833,16 @@ async function createApp() {
     }
   });
 
-  app.post('/api/storage/files/:id/cool', requireAuth, async (req, res) => {
+  app.post('/api/storage/files/:id/cool', requireAuth, async (req: AuthedRequest, res: Response) => {
     const vault = loadVault();
     const file = vault.files.find((f) => f.id === req.params.id);
     if (!file) return res.status(404).json({ error: 'File not found' });
+    if (isFolderInSecureTree(vault, file.folderId) && !verifySecureFolderSession(req, vault, true)) {
+      return res.status(403).json({
+        error: 'Unlock Secure Folder to change storage tier for protected files.',
+        code: 'SECURE_FOLDER_LOCKED',
+      });
+    }
 
     try {
       const updated = await offloadSingleFileToCloudinary(vault, file, 'COLD');
@@ -1532,10 +1859,16 @@ async function createApp() {
     }
   });
 
-  app.post('/api/storage/files/:id/warm', requireAuth, async (req, res) => {
+  app.post('/api/storage/files/:id/warm', requireAuth, async (req: AuthedRequest, res: Response) => {
     const vault = loadVault();
     const file = vault.files.find((f) => f.id === req.params.id);
     if (!file) return res.status(404).json({ error: 'File not found' });
+    if (isFolderInSecureTree(vault, file.folderId) && !verifySecureFolderSession(req, vault, true)) {
+      return res.status(403).json({
+        error: 'Unlock Secure Folder to change storage tier for protected files.',
+        code: 'SECURE_FOLDER_LOCKED',
+      });
+    }
 
     try {
       const updated = await warmSingleFileToHotStorage(vault, file);
@@ -1552,10 +1885,16 @@ async function createApp() {
     }
   });
 
-  app.post('/api/storage/files/:id/archive', requireAuth, async (req, res) => {
+  app.post('/api/storage/files/:id/archive', requireAuth, async (req: AuthedRequest, res: Response) => {
     const vault = loadVault();
     const file = vault.files.find((f) => f.id === req.params.id);
     if (!file) return res.status(404).json({ error: 'File not found' });
+    if (isFolderInSecureTree(vault, file.folderId) && !verifySecureFolderSession(req, vault, true)) {
+      return res.status(403).json({
+        error: 'Unlock Secure Folder to archive protected files.',
+        code: 'SECURE_FOLDER_LOCKED',
+      });
+    }
 
     const cloudCfg = getCloudinaryConfig();
     if (cloudCfg && file.storageProvider !== 'CLOUDINARY') {
@@ -1588,10 +1927,16 @@ async function createApp() {
     });
   });
 
-  app.post('/api/storage/files/:id/unarchive', requireAuth, async (req, res) => {
+  app.post('/api/storage/files/:id/unarchive', requireAuth, async (req: AuthedRequest, res: Response) => {
     const vault = loadVault();
     const file = vault.files.find((f) => f.id === req.params.id);
     if (!file) return res.status(404).json({ error: 'File not found' });
+    if (isFolderInSecureTree(vault, file.folderId) && !verifySecureFolderSession(req, vault, true)) {
+      return res.status(403).json({
+        error: 'Unlock Secure Folder to restore protected files.',
+        code: 'SECURE_FOLDER_LOCKED',
+      });
+    }
 
     try {
       const warmed = await warmSingleFileToHotStorage(vault, file);
@@ -1661,8 +2006,8 @@ async function createApp() {
     const vite = await createViteServer({
       server: {
         middlewareMode: true,
-        hmr: hmrDisabled ? false : { server: httpServer },
-        ws: { server: httpServer },
+        hmr: hmrDisabled ? false : true,
+        ws: hmrDisabled ? false : { server: httpServer },
       },
       appType: 'spa',
     });

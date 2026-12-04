@@ -43,6 +43,8 @@ export interface JwtPayload {
   type: 'access' | 'refresh' | 'stream';
   jti?: string;
   fid?: string;
+  sid?: string;
+  sfSid?: string;
   iat: number;
   exp: number;
 }
